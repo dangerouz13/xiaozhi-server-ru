@@ -1,4 +1,7 @@
-FROM ghcr.io/xinnan-tech/xiaozhi-esp32-server:server_latest
+# ПИН на 0.9.8: server_latest (v0.9.9, 2026-12-15) удалил core/utils/p3.py и
+# переехал server/ -> main/xiaozhi-server/; наши custom_src/патчи под него
+# не портированы. Обновление апстрима — отдельной задачей с портированием.
+FROM ghcr.io/xinnan-tech/xiaozhi-esp32-server:server_0.9.8
 ENV TZ=Europe/Moscow
 # ПРОКСИ ДЛЯ ВНЕШНИХ API (Gemini/Groq/OpenAI/Яндекс/yt-dlp).
 # Если хостинг имеет ПРЯМОЙ доступ к LLM API (обычно зарубежный) —
