@@ -1,0 +1,9 @@
+# Приучаем git хранить и checkout'ить текстовые файлы с LF (стек живёт на Linux)
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+*.wav binary
+*.png binary
+*.jpg binary

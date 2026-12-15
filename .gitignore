@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.venv/
+
+# локальные веса/модели (не в гите)
+local-asr/model-ru/
+local-asr/voices_large/
+
+# временное
+*.bak
+*.bak2
+*.bak-dec14b
+*.tmp
+/tmp/
+
+# ОС
+.DS_Store
+Thumbs.db
+
+# Ключи и токены: рабочий конфиг не версионируется (с 2026-12-15).
+# Шаблон без ключей — server/data/.config.yaml.example.
+server/data/.config.yaml

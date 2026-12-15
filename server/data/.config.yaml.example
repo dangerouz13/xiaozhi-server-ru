@@ -1,0 +1,75 @@
+# ШАБЛОН конфигурации. Скопируйте этот файл в server/data/.config.yaml
+# и заполните свои ключи. Реальный .config.yaml содержит живые ключи,
+# добавлен в .gitignore и в репозиторий НЕ попадает.
+server:
+  ip: 0.0.0.0
+  port: 8000
+  http_port: 8003
+  web_port: 8080
+  audio_opus_bitrate: 192000
+  # Адрес сервера, доступный устройству ESP32 (домен или публичный IP):
+  websocket: ws://YOUR_HOST_OR_DOMAIN:8000/xiaozhi/v1/
+  vision_explain: http://YOUR_HOST_OR_DOMAIN:8003/mcp/vision/explain
+
+selected_module:
+  VAD: SileroVAD
+  ASR: LocalASR
+  LLM: CascadeOpenAI
+  Intent: function_call
+  TTS: TeraTTS
+  Memory: PowerMem
+
+VAD:
+  SileroVAD:
+    type: silero
+    model_repo: snakers4/silero-vad
+    threshold: 0.5
+    min_silence_duration_ms: 450
+    barge_in_enabled: true
+
+ASR:
+  LocalASR:
+    type: local_http
+    url: http://host.docker.internal:8091/transcribe
+
+LLM:
+  CascadeOpenAI:
+    type: openai
+    primary_model: gemini-3-flash-preview
+    primary_timeout_sec: 3.8
+    disable_thinking: true
+    # Ключ Google AI Studio: https://aistudio.google.com/apikey
+    gemini_api_key: "PASTE_GEMINI_KEY"
+    gemini_base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"
+    # Ключ Groq: https://console.groq.com/keys
+    groq_api_key: "PASTE_GROQ_KEY"
+    groq_base_url: "https://api.groq.com/openai/v1"
+    # OpenAI-провайдер (опционально): https://platform.openai.com/api-keys
+    openai_api_key: "PASTE_OPENAI_KEY"
+    openai_base_url: "https://api.openai.com/v1"
+    # Спящий слот g4f (опционально): раскомментарьте при своём эндпоинте
+    # g4f_base_url: "http://g4f:8080/v1"
+    # Порядок перебора: префиксы groq:/openai:/g4f:, без префикса — Gemini
+    fallback_chain:
+      - "gemini-3-flash-preview"
+      - "groq:openai/gpt-oss-120b"
+      - "openai:gpt-5.4-mini"
+
+TTS:
+  TeraTTS:
+    type: tera_http
+    url: http://tera-tts:8092/tts
+
+Memory:
+  PowerMem:
+    type: mem_local_short
+    llm: CascadeOpenAI
+
+# Токен Яндекс.Музыки (session_id из cookies браузера, авторизованного в
+# музыке) — нужен скиллам music/wave. Как получить: см. README, раздел
+# «Куда добавлять ключи».
+yandex_music_token: "PASTE_YANDEX_MUSIC_TOKEN"
+close_connection_no_voice_time: 25
+end_prompt:
+  enable: true
+  prompt: "Попрощайся кратко, тепло и естественно на русском языке, без лишних слов."
