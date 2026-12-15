@@ -64,15 +64,9 @@ _ORDINAL_MAP: Dict[str, int] = {
 
 
 class NewsSkill:
-    def __init__(
-        self,
-        default_source_key: str = "риа",
-        items_per_page: int = 3,
-        default_region: str = "Краснодар",
-    ):
+    def __init__(self, default_source_key: str = "риа", items_per_page: int = 3):
         self.default_source_key = default_source_key if default_source_key in _SOURCES else "риа"
         self.items_per_page = max(1, min(7, items_per_page))
-        self.default_region = default_region
         self._last_items: List[Tuple[str, str]] = []
         self._last_offset: int = 0
         self._last_label: str = ""
@@ -133,15 +127,6 @@ class NewsSkill:
         self._last_offset = offset + len(chunk)
         numbered = [f"{idx + 1}. {title}" for idx, (title, _) in enumerate(chunk, start=offset)]
         return f"{label}: " + ". ".join(numbered) + "."
-
-    async def _read_region(self, city: str) -> Optional[str]:
-        url = self._google_news_rss(f"{city} новости")
-        items = await self._fetch_feed(url, strip_source_suffix=True)
-        if not items:
-            return None
-        self._last_items = items
-        self._last_label = f"Новости: {city}"
-        return self._format_slice(self._last_label, items, 0)
 
     async def handle(self, text: str, conn=None) -> Optional[str]:
         t = re.sub(r"\s+", " ", (text or "").lower().strip(" ?!.,"))
@@ -210,27 +195,19 @@ class NewsSkill:
             t,
         )
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        city = ""
         if cleaned and not explicit_source:
             city = self._normalize_city(cleaned)
-        if city:
-            try:
-                result = await self._read_region(city)
-                if not result:
-                    return f"Свежих новостей по региону {city} не найдено."
-                return result
-            except Exception:
-                return f"Не удалось загрузить новости для региона {city}."
-
-        # 7.5. Город не задан — приоритет региональным новостям региона
-        # по умолчанию. При пустой ленте или ошибке тихо уходим на главный.
-        if not explicit_source and self.default_region:
-            try:
-                result = await self._read_region(self.default_region)
-                if result:
-                    return result
-            except Exception:
-                pass
+            if city:
+                try:
+                    url = self._google_news_rss(f"{city} новости")
+                    items = await self._fetch_feed(url, strip_source_suffix=True)
+                    if not items:
+                        return f"Свежих новостей по региону {city} не найдено."
+                    self._last_items = items
+                    self._last_label = f"Новости: {city}"
+                    return self._format_slice(self._last_label, items, 0)
+                except Exception:
+                    return f"Не удалось загрузить новости для региона {city}."
 
         # 8. Основной источник новостей (РИА / ТАСС / РБК / Лента / Интерфакс)
         source_title, source_url = _SOURCES[chosen_source_key]
