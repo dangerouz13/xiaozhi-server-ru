@@ -1,0 +1,32 @@
+# Base-образ tera-tts:base — первичная сборка TeraTTS-стекa с нуля.
+# Собирается rebuild.sh только если образ отсутствует:
+#   docker build -f Dockerfile.base -t tera-tts:base <repo>/tts
+# Затем поверх него собирается overlay (Dockerfile) → tera-tts:ready.
+
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg libsndfile1 git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+        torch torchaudio \
+    && pip install --no-cache-dir \
+        fastapi uvicorn soundfile numpy silero-stress omegaconf
+
+RUN pip install --no-cache-dir git+https://github.com/artyomka1605/TeraTTS.git || true
+
+RUN git clone --depth 1 https://github.com/snakers4/silero-models \
+        /root/.cache/torch/hub/snakers4_silero-models_master
+
+COPY v4_ru.pt /root/.cache/torch/hub/snakers4_silero-models_master/src/silero/model/v4_ru.pt
+
+EXPOSE 8092
+
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8092", "--workers", "1"]

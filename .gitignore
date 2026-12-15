@@ -22,4 +22,9 @@ Thumbs.db
 
 # Ключи и токены: рабочий конфиг не версионируется (с 2026-12-15).
 # Шаблон без ключей — server/data/.config.yaml.example.
-server/data/.config.yaml
+server/.config.yaml
+server/data/
+*.config.yaml
+
+# Runtime-состояние скилла «Новости» (пишет админка /news/source на сервере)
+server/data/news_sources.json

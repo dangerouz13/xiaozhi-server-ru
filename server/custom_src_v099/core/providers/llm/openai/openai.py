@@ -1,0 +1,568 @@
+import os
+import re
+import time
+import asyncio
+import concurrent.futures
+from typing import List, Dict, Optional, Tuple, Any
+import httpx
+from openai import AsyncOpenAI
+from config.logger import setup_logging
+
+TAG = __name__
+
+
+def _g4f_http_client() -> httpx.AsyncClient:
+    # g4f живёт в docker-сети по http-адресу; прокси-переменные контейнера
+    # (SOCKS на хозяина) ломают такой запрос, поэтому trust_env=False.
+    return httpx.AsyncClient(trust_env=False, timeout=30.0)
+logger = setup_logging()
+
+RU_MODEL_NAMES = {
+    "gemini-3.5-flash-lite": "Джемини 3.5 Флэш Лайт",
+    "gemini-flash-lite-latest": "Джемини Флэш Лайт (последняя)",
+    "gemini-3-flash-preview": "Джемини 3 Флэш Превью",
+    "gemini-flash-latest": "Джемини Флэш (последняя)",
+    "groq:openai/gpt-oss-120b": "Грок GPT-OSS 120B",
+    "groq:qwen/qwen3.8-27b": "Грок Qwen 3.8 27B",
+    "openai:gpt-5.4-mini": "Джи Пи Ти 5.4 Мини",
+    "openai:gpt-5.4-nano": "Джи Пи Ти 5.4 Нано",
+    "openai:gpt-5.4": "Джи Пи Ти 5.4",
+}
+
+DEFAULT_FALLBACK_CHAIN = [
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+    "gemini-flash-latest",
+    "groq:openai/gpt-oss-120b",
+    "groq:qwen/qwen3.8-27b",
+]
+
+RU_SYSTEM_GUARD = (
+    "Отвечай исключительно на русском языке. Никогда не используй китайский или другие языки, "
+    "если пользователь явно не попросил перевести. Будь кратким и естественным."
+)
+
+
+def _sanitize_messages(
+    raw_messages: List[Dict[str, Any]], system_prompt: str
+) -> List[Dict[str, Any]]:
+    sys_parts = [p for p in (system_prompt, RU_SYSTEM_GUARD) if p]
+    combined_sys = "\n".join(sys_parts)
+    result: List[Dict[str, Any]] = [{"role": "system", "content": combined_sys}]
+    pending_tool_ids = set()
+
+    for m in raw_messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if not role or role == "system":
+            continue
+
+        if role == "assistant":
+            tool_calls = m.get("tool_calls")
+            content = m.get("content")
+            msg: Dict[str, Any] = {
+                "role": "assistant",
+                "content": content if isinstance(content, str) else "",
+            }
+            extracted_ids = set()
+            if isinstance(tool_calls, list) and tool_calls:
+                valid_tcs = []
+                for tc in tool_calls:
+                    if isinstance(tc, dict) and tc.get("id"):
+                        valid_tcs.append(tc)
+                        extracted_ids.add(str(tc["id"]))
+                if valid_tcs:
+                    msg["tool_calls"] = valid_tcs
+            if msg["content"] or msg.get("tool_calls"):
+                result.append(msg)
+                pending_tool_ids = extracted_ids
+            continue
+
+        if role == "tool":
+            tc_id = m.get("tool_call_id")
+            content = m.get("content")
+            if tc_id and str(tc_id) in pending_tool_ids and isinstance(content, str):
+                result.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(tc_id),
+                        "content": content,
+                    }
+                )
+                pending_tool_ids.discard(str(tc_id))
+            continue
+
+        if role == "user":
+            content = m.get("content")
+            if isinstance(content, str) and content.strip():
+                pending_tool_ids.clear()
+                result.append({"role": "user", "content": content})
+
+    return result
+
+
+class CascadeLLMProvider:
+    def __init__(self, config: dict):
+        cfg = config if isinstance(config, dict) else {}
+        llm_section = cfg.get("LLM") if isinstance(cfg.get("LLM"), dict) else {}
+        llm_cfg = (
+            llm_section.get("CascadeOpenAI")
+            or llm_section.get("OpenAILLM")
+            or {}
+        )
+        if not isinstance(llm_cfg, dict):
+            llm_cfg = {}
+
+        def _pick_key(*names: str) -> str:
+            for name in names:
+                for src in (llm_cfg, llm_section, cfg):
+                    if isinstance(src, dict) and src.get(name):
+                        val = str(src[name]).strip()
+                        if val:
+                            return val
+                env_val = os.getenv(name.upper(), "")
+                if env_val and env_val.strip():
+                    return env_val.strip()
+            return ""
+
+        self.primary_model = llm_cfg.get("primary_model", "gemini-3.5-flash-lite")
+        self.timeout_sec = float(llm_cfg.get("primary_timeout_sec", 3.8))
+        self.disable_thinking = bool(llm_cfg.get("disable_thinking", True))
+        self.fallback_chain: List[str] = llm_cfg.get(
+            "fallback_chain", DEFAULT_FALLBACK_CHAIN
+        )
+        self.system_prompt = (cfg.get("prompt") or "").strip()
+
+        self._gemini_key = _pick_key("gemini_api_key", "GEMINI_API_KEY", "api_key")
+        self._gemini_url = (
+            _pick_key("gemini_base_url", "GEMINI_BASE_URL")
+            or "https://generativelanguage.googleapis.com/v1beta/openai/"
+        )
+        self._groq_key = _pick_key("groq_api_key", "GROQ_API_KEY")
+        self._groq_url = (
+            _pick_key("groq_base_url", "GROQ_BASE_URL")
+            or "https://api.groq.com/openai/v1"
+        )
+        self._openai_key = _pick_key("openai_api_key", "OPENAI_API_KEY")
+        self._openai_url = (
+            _pick_key("openai_base_url", "OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        )
+        # g4f (gpt4free) — бесплатный OpenAI-совместимый last-resort провайдер.
+        # Включается только явным g4f_base_url в конфиге; модель в chain — с
+        # префиксом "g4f:" (обычно g4f:auto). Ответы медленные — свой таймаут.
+        self._g4f_url = _pick_key("g4f_base_url", "G4F_BASE_URL")
+        self._g4f_key = _pick_key("g4f_api_key", "G4F_API_KEY") or "g4f-local"
+        self.g4f_timeout_sec = float(llm_cfg.get("g4f_timeout_sec", 25.0))
+
+        self.gemini_client = (
+            AsyncOpenAI(api_key=self._gemini_key, base_url=self._gemini_url)
+            if self._gemini_key
+            else None
+        )
+        self.groq_client = (
+            AsyncOpenAI(api_key=self._groq_key, base_url=self._groq_url)
+            if self._groq_key
+            else None
+        )
+        self.openai_client = (
+            AsyncOpenAI(api_key=self._openai_key, base_url=self._openai_url)
+            if self._openai_key
+            else None
+        )
+        self.g4f_client = (
+            AsyncOpenAI(
+                api_key=self._g4f_key,
+                base_url=self._g4f_url,
+                http_client=_g4f_http_client(),
+            )
+            if self._g4f_url
+            else None
+        )
+
+        self.forced_provider: Optional[str] = None
+        self.active_model: str = self.primary_model
+        self._sticky_wins: int = 0  # успехи резервной модели подряд (балансировщик)
+
+        loaded = [
+            name
+            for name, client in (
+                ("gemini", self.gemini_client),
+                ("groq", self.groq_client),
+                ("openai", self.openai_client),
+                ("g4f", self.g4f_client),
+            )
+            if client is not None
+        ]
+        logger.bind(tag=TAG).info(
+            "CascadeOpenAI: провайдеры с ключами — "
+            + (", ".join(loaded) if loaded else "НИ ОДНОГО (cascade не будет работать)")
+        )
+
+    @property
+    def api_key(self) -> str:
+        # Внешний код (mem_local_short и др.) читает .api_key и передаёт его
+        # в check_model_key, который делает `"你" in modelKey` и падает на None.
+        return self._gemini_key or self._groq_key or self._openai_key or ""
+
+    def _split_provider(self, model_spec: str) -> Tuple[str, str]:
+        if model_spec.startswith("groq:"):
+            return "groq", model_spec.split(":", 1)[1]
+        if model_spec.startswith("openai:"):
+            return "openai", model_spec.split(":", 1)[1]
+        if model_spec.startswith("g4f:"):
+            return "g4f", model_spec.split(":", 1)[1]
+        return "gemini", model_spec
+
+    def _client_for(self, provider: str):
+        if provider == "groq":
+            return self.groq_client
+        if provider == "openai":
+            return self.openai_client
+        if provider == "g4f":
+            return self.g4f_client
+        return self.gemini_client
+
+    def _available(self, specs: List[str]) -> List[str]:
+        """Оставляет только модели тех провайдеров, у которых есть клиент с ключом."""
+        out: List[str] = []
+        for spec in specs:
+            provider, _ = self._split_provider(spec)
+            if self._client_for(provider) is not None:
+                out.append(spec)
+        return out
+
+    def _ensure_russian_messages(
+        self, messages: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        return _sanitize_messages(messages, self.system_prompt)
+
+    def _build_kwargs(
+        self,
+        provider: str,
+        model_name: str,
+        messages: List[Dict[str, Any]],
+        max_tokens: int = 512,
+    ) -> dict:
+        kwargs = {
+            "model": model_name,
+            "messages": self._ensure_russian_messages(messages),
+            "max_tokens": max_tokens,
+            "temperature": 0.6,
+        }
+        if provider == "openai" and model_name.startswith("gpt-5"):
+            # gpt-5.x на chat/completions: temperature только default,
+            # max_tokens переименован в max_completion_tokens.
+            kwargs.pop("temperature", None)
+            kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+        return kwargs
+
+    async def _call_single(
+        self, model_spec: str, messages: List[Dict[str, Any]], timeout: float
+    ) -> str:
+        provider, model_name = self._split_provider(model_spec)
+        client = self._client_for(provider)
+        if client is None:
+            raise RuntimeError(f"Клиент для провайдера {provider} не настроен")
+
+        kwargs = self._build_kwargs(provider, model_name, messages)
+        resp = await asyncio.wait_for(
+            client.chat.completions.create(**kwargs), timeout=timeout
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    async def handle_voice_control(self, user_text: str) -> Optional[str]:
+        norm = re.sub(r"\s+", " ", user_text.lower().strip())
+
+        if "какая сейчас модель" in norm or "какая модель активна" in norm:
+            t0 = time.perf_counter()
+            ping_timeout = (
+                self.g4f_timeout_sec
+                if self._split_provider(self.active_model)[0] == "g4f"
+                else 6.0
+            )
+            try:
+                await self._call_single(
+                    self.active_model,
+                    [{"role": "user", "content": "Ответь одним словом: ок"}],
+                    timeout=ping_timeout,
+                )
+                elapsed = time.perf_counter() - t0
+                ru_name = RU_MODEL_NAMES.get(self.active_model, self.active_model)
+                return f"Сейчас активна модель {ru_name}. Живой пинг занял {elapsed:.2f} секунды."
+            except Exception as e:
+                ru_name = RU_MODEL_NAMES.get(self.active_model, self.active_model)
+                return f"Активна модель {ru_name}, но проверка отклика завершилась ошибкой: {e}"
+
+        if any(
+            k in norm
+            for k in (
+                "переключись на модель грок",
+                "подключи модель грок",
+                "отключи модель джемини",
+            )
+        ):
+            self.forced_provider = "groq"
+            self.active_model = "groq:openai/gpt-oss-120b"
+            return "Принято. Жёстко переключился на модель Грок GPT-OSS 120B."
+
+        if any(
+            k in norm
+            for k in (
+                "вернись на модель джемини",
+                "подключи модель джемини",
+                "включи модель джемини",
+            )
+        ):
+            self.forced_provider = "gemini"
+            self.active_model = self.primary_model
+            return "Принято. Вернулся на основную модель Джемини 3.5 Флэш Лайт."
+
+        return None
+
+    async def generate_response(
+        self, messages: List[Dict[str, Any]], user_text: str = ""
+    ) -> str:
+        if user_text:
+            ctrl_reply = await self.handle_voice_control(user_text)
+            if ctrl_reply is not None:
+                return ctrl_reply
+
+        if self.forced_provider == "groq":
+            candidates = ["groq:openai/gpt-oss-120b", "groq:qwen/qwen3.8-27b"]
+        elif self.forced_provider == "gemini":
+            candidates = [
+                self.primary_model,
+                "gemini-flash-lite-latest",
+                "gemini-3-flash-preview",
+                "gemini-flash-latest",
+            ]
+        else:
+            candidates = [self.primary_model] + [
+                m for m in self.fallback_chain if m != self.primary_model
+            ]
+            # Балансировщик: последняя успешная модель идёт первой, иначе
+            # каждый запрос снова долбит упавшую primary до конца таймаута.
+            # Каждое 5-е обращение — probe primary (при успехе активная
+            # модель меняется на primary штатно, при провале липкость
+            # продолжается; active_model при probe не трогаем).
+            if (
+                self.active_model in candidates
+                and self.active_model != self.primary_model
+            ):
+                self._sticky_wins += 1
+                if self._sticky_wins >= 5:
+                    self._sticky_wins = 0
+                else:
+                    candidates.remove(self.active_model)
+                    candidates.insert(0, self.active_model)
+            else:
+                self._sticky_wins = 0
+
+        # Модели провайдеров без ключа сразу исключаются из цепочки,
+        # иначе на каждый ответ сыпется WARNING на каждую gemini-модель.
+        candidates = self._available(candidates)
+        if not candidates:
+            raise RuntimeError(
+                "Не настроено ни одного LLM-провайдера: gemini_api_key и "
+                "groq_api_key пустые"
+            )
+
+        last_err = None
+        for idx, spec in enumerate(candidates):
+            provider, _ = self._split_provider(spec)
+            per_call_timeout = (
+                self.timeout_sec
+                if (
+                    idx == 0
+                    and spec == self.primary_model
+                    and self.forced_provider is None
+                )
+                # g4f отвечает медленно (10-30 c), 8-секундный корсет его всегда
+                # убивал бы — для него отдельный (настраиваемый) таймаут.
+                else (self.g4f_timeout_sec if provider == "g4f" else 8.0)
+            )
+            try:
+                content = await self._call_single(
+                    spec, messages, timeout=per_call_timeout
+                )
+                if content:
+                    self.active_model = spec
+                    return content
+            except Exception as exc:
+                last_err = exc
+                logger.bind(tag=TAG).warning(
+                    f"Cascade model {spec} failed: {repr(exc)}"
+                )
+                continue
+
+        raise RuntimeError(
+            f"Все модели каскада недоступны. Последняя ошибка: {last_err}"
+        )
+
+    def response_with_functions(
+        self, session_id: str, dialogue, functions=None, **kwargs
+    ):
+        last_user_text = ""
+        raw_msgs = (
+            dialogue.get_llm_dialogue()
+            if hasattr(dialogue, "get_llm_dialogue")
+            else (dialogue or [])
+        )
+        for m in raw_msgs:
+            if isinstance(m, dict) and m.get("role") == "user":
+                c = m.get("content")
+                if isinstance(c, str) and c.strip():
+                    last_user_text = c
+
+        messages = _sanitize_messages(raw_msgs, self.system_prompt)
+        if not any(m.get("role") == "user" for m in messages):
+            messages.append({"role": "user", "content": last_user_text or "Привет"})
+
+        def _run_in_fresh_loop():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            gem_client = (
+                AsyncOpenAI(api_key=self._gemini_key, base_url=self._gemini_url)
+                if self._gemini_key
+                else None
+            )
+            grq_client = (
+                AsyncOpenAI(api_key=self._groq_key, base_url=self._groq_url)
+                if self._groq_key
+                else None
+            )
+            oai_client = (
+                AsyncOpenAI(api_key=self._openai_key, base_url=self._openai_url)
+                if self._openai_key
+                else None
+            )
+            gfour_client = (
+                AsyncOpenAI(
+                    api_key=self._g4f_key,
+                    base_url=self._g4f_url,
+                    http_client=_g4f_http_client(),
+                )
+                if self._g4f_url
+                else None
+            )
+            orig_gem, orig_grq, orig_oai, orig_g4f = (
+                self.gemini_client,
+                self.groq_client,
+                self.openai_client,
+                self.g4f_client,
+            )
+            self.gemini_client, self.groq_client, self.openai_client, self.g4f_client = (
+                gem_client,
+                grq_client,
+                oai_client,
+                gfour_client,
+            )
+            try:
+                return loop.run_until_complete(
+                    self.generate_response(messages, last_user_text)
+                )
+            finally:
+                try:
+                    cleanup_coros = []
+                    for client in (gem_client, grq_client, oai_client, gfour_client):
+                        if client is not None:
+                            cleanup_coros.append(client.close())
+                    if cleanup_coros:
+                        loop.run_until_complete(
+                            asyncio.gather(*cleanup_coros, return_exceptions=True)
+                        )
+                finally:
+                    (
+                        self.gemini_client,
+                        self.groq_client,
+                        self.openai_client,
+                        self.g4f_client,
+                    ) = orig_gem, orig_grq, orig_oai, orig_g4f
+                    asyncio.set_event_loop(None)
+                    loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            reply = pool.submit(_run_in_fresh_loop).result(timeout=30)
+
+        yield reply, None
+
+    def response(self, session_id: str, dialogue, **kwargs):
+        # Контракт LLMProviderBase для прямого чата без tools (connection.py
+        # зовёт response() на plain-ветке и на финальном проходе после
+        # инструментов): синхронный генератор, отдающий текстовые фрагменты.
+        for reply, _ in self.response_with_functions(session_id, dialogue):
+            yield reply
+
+    def response_no_stream(self, system, user_data=None, **kwargs) -> str:
+        # Синхронный single-shot вызов (используется mem_local_short для
+        # свёртки диалога). System-промпт сохраняется как есть, без RU-rewrite.
+        messages: List[Dict[str, Any]] = []
+        if isinstance(system, list):
+            messages = list(system)
+        else:
+            if system:
+                messages.append({"role": "system", "content": str(system)})
+            if isinstance(user_data, list):
+                messages.extend(user_data)
+            elif user_data is not None:
+                messages.append({"role": "user", "content": str(user_data)})
+
+        max_tokens = int(kwargs.get("max_tokens", 512))
+        temperature = float(kwargs.get("temperature", 0.6))
+
+        async def _go() -> str:
+            chain = self._available(
+                [self.primary_model]
+                + [m for m in self.fallback_chain if m != self.primary_model]
+            )
+            last_exc: Optional[Exception] = None
+            for spec in chain:
+                provider, model_name = self._split_provider(spec)
+                client = self._client_for(provider)
+                if client is None:
+                    continue
+                try:
+                    resp = await asyncio.wait_for(
+                        client.chat.completions.create(
+                            model=model_name,
+                            messages=messages,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                        ),
+                        timeout=25.0,
+                    )
+                    text = (resp.choices[0].message.content or "").strip()
+                    if text:
+                        return text
+                    # Пустой ответ (например, reasoning-модель потратила весь
+                    # max_tokens) — считаем неудачей и пробуем следующую модель.
+                    last_exc = RuntimeError(f"{spec} вернула пустой ответ")
+                except Exception as exc:
+                    last_exc = exc
+                    logger.bind(tag=TAG).warning(
+                        f"Cascade(no-stream) model {spec} failed: {repr(exc)}"
+                    )
+            if last_exc is not None:
+                raise RuntimeError(
+                    f"Все модели каскада (no-stream) недоступны: {last_exc}"
+                )
+            return ""
+
+        def _run_in_fresh_loop() -> str:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                return loop.run_until_complete(_go())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_run_in_fresh_loop).result(timeout=60)
+
+class LLMProvider(CascadeLLMProvider):
+    def __init__(self, config: dict = None, **kwargs):
+        cfg = config if isinstance(config, dict) else (kwargs.get("config") or {})
+        super().__init__(cfg)

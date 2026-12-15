@@ -12,7 +12,7 @@ from core.skills.music import MusicSkill
 from core.skills.wave import WaveSkill
 from core.skills.story import StorySkill
 from core.skills.weather import WeatherSkill
-from core.skills.news import NewsSkill
+from core.skills.news import NewsSkill, read_news_config, resolve_default_source
 
 TAG = __name__
 logger = setup_logging()
@@ -22,7 +22,13 @@ music_skill = MusicSkill()
 wave_skill = WaveSkill()
 story_skill = StorySkill()
 weather_skill = WeatherSkill()
-news_skill = NewsSkill()
+# Источник по умолчанию: data/news_sources.json (админка) > news.default_source
+# из .config.yaml > «риа». Оверлей каталога грузится один раз при импорте
+# core.skills.news (см. load_overlay в news.py).
+_news_config = read_news_config()
+news_skill = NewsSkill(
+    default_source_key=resolve_default_source(_news_config.get("default_source"))
+)
 
 _FAREWELL_RE = re.compile(
     r"\b(?:до скорого|до встречи|хорошего дня|всего доброго|пока|до свидания)\b",

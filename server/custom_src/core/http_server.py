@@ -6,6 +6,99 @@ from core.api.vision_handler import VisionHandler
 
 TAG = __name__
 
+NEWS_ADMIN_HTML = """<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Источники новостей</title>
+<style>
+body{background:#14161a;color:#e6e6e6;font-family:system-ui,Arial,sans-serif;margin:0;padding:24px}
+.wrap{max-width:640px;margin:0 auto}
+h1{font-size:20px}
+.hint{color:#8a919e;font-size:13px}
+.src{display:flex;align-items:center;gap:10px;padding:10px 12px;margin:6px 0;background:#1e2126;border:1px solid #2c313a;border-radius:8px}
+.src input{accent-color:#4f8cff}
+.name{font-weight:600;white-space:nowrap}
+.url{color:#8a919e;font-size:12px;word-break:break-all;flex:1}
+.tag{font-size:11px;color:#8a919e;border:1px solid #2c313a;border-radius:4px;padding:1px 5px;white-space:nowrap}
+button{background:#2c313a;border:1px solid #3a4150;color:#e6e6e6;border-radius:6px;padding:6px 10px;cursor:pointer}
+button:hover{background:#3a4150}
+.del{color:#e07a7a}
+form{background:#1e2126;border:1px solid #2c313a;border-radius:8px;padding:12px;margin-top:16px;display:grid;gap:8px}
+input{background:#14161a;border:1px solid #2c313a;color:#e6e6e6;border-radius:6px;padding:8px}
+#status{margin-top:12px;min-height:20px;font-size:14px;color:#9fd49f}
+#status.err{color:#e07a7a}
+</style>
+</head>
+<body><div class="wrap">
+<h1>Источники новостей</h1>
+<p class="hint">Радио-кнопка — источник по умолчанию (используется, когда источник не назван в запросе).
+Изменения применяются сразу и сохраняются в data/news_sources.json — переживают пересборку образа.</p>
+<div id="list"></div>
+<form id="addform">
+<div>Добавить свой RSS-источник</div>
+<input id="f_name" type="text" placeholder="Название (1-30 символов)" maxlength="30" required>
+<input id="f_url" type="url" placeholder="https://example.com/rss" required>
+<input id="f_count" type="number" min="1" max="20" placeholder="Count 1-20 (необязательно)">
+<button type="submit">Добавить</button>
+</form>
+<div id="status"></div>
+</div>
+<script>
+var KEY = new URLSearchParams(location.search).get('key') || localStorage.getItem('newsAdminKey') || '';
+function status(msg, err){ var s=document.getElementById('status'); s.textContent=msg; s.className=err?'err':''; }
+function refresh(){
+  fetch('/news/sources').then(function(r){return r.json();}).then(function(data){
+    var list=document.getElementById('list'); list.innerHTML='';
+    data.sources.forEach(function(s){
+      var row=document.createElement('div'); row.className='src';
+      var radio=document.createElement('input'); radio.type='radio'; radio.name='def'; radio.value=s.key;
+      radio.checked=(s.key===data.default);
+      radio.onchange=function(){ post({default:s.key}); };
+      row.appendChild(radio);
+      var n=document.createElement('span'); n.className='name'; n.textContent=s.name; row.appendChild(n);
+      var u=document.createElement('span'); u.className='url'; u.textContent=s.url; row.appendChild(u);
+      var tag=document.createElement('span'); tag.className='tag';
+      tag.textContent=s.builtin?'встроенный':('свой'+(s.count?(' x'+s.count):''));
+      row.appendChild(tag);
+      if(!s.builtin){
+        var b=document.createElement('button'); b.className='del'; b.textContent='Удалить';
+        b.onclick=function(){ if(confirm('Удалить источник \\u00ab'+s.name+'\\u00bb?')) post({del:s.key}); };
+        row.appendChild(b);
+      }
+      list.appendChild(row);
+    });
+    if(data.items_per_page){ status('Сейчас читается по '+data.items_per_page+' новостей за выпуск.'); }
+  }).catch(function(e){ status('Ошибка загрузки: '+e.message, true); });
+}
+function api(path, opts){
+  opts.headers=Object.assign({'X-Key':KEY}, opts.headers||{});
+  return fetch(path, opts).then(function(r){
+    if(r.status===401){
+      var k=prompt('Нужен ключ администратора (news.admin_key в .config.yaml)');
+      if(k){ KEY=k.trim(); localStorage.setItem('newsAdminKey',KEY); return api(path,opts); }
+      throw new Error('Ключ не введён');
+    }
+    return r;
+  });
+}
+function post(body){
+  api('/news/sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(function(r){return r.json();})
+    .then(function(data){ if(!data.ok) throw new Error(data.error||'ошибка'); status('Готово: изменения применены и сохранены'); refresh(); })
+    .catch(function(e){ status('Ошибка: '+e.message, true); });
+}
+document.getElementById('addform').onsubmit=function(ev){
+  ev.preventDefault();
+  var body={add:{name:f_name.value,url:f_url.value}};
+  if(f_count.value){ body.add.count=parseInt(f_count.value,10); }
+  post(body); f_name.value=''; f_url.value=''; f_count.value='';
+};
+refresh();
+</script>
+</body></html>"""
+
 
 class SimpleHttpServer:
     def __init__(self, config: dict):
@@ -13,6 +106,8 @@ class SimpleHttpServer:
         self.logger = setup_logging()
         self.ota_handler = OTAHandler(config)
         self.vision_handler = VisionHandler(config)
+        news_config = config.get("news") if isinstance(config.get("news"), dict) else {}
+        self._news_admin_key = str(news_config.get("admin_key") or "").strip()
 
     def _get_websocket_url(self, local_ip: str, port: int) -> str:
         server_config = self.config["server"]
@@ -55,6 +150,27 @@ class SimpleHttpServer:
                         ),
                     ]
                 )
+                app.add_routes(
+                    [
+                        web.get("/news/source", self.handle_news_source_page),
+                        web.get("/news/sources", self.handle_news_sources_get),
+                        web.post("/news/sources", self.handle_news_sources_post),
+                    ]
+                )
+                if not self._news_admin_key:
+                    try:
+                        from core.skills.news import read_news_config
+
+                        self._news_admin_key = str(
+                            read_news_config().get("admin_key") or ""
+                        ).strip()
+                    except Exception:
+                        pass
+                if not self._news_admin_key:
+                    self.logger.bind(tag=TAG).warning(
+                        "Новости: admin-страница открыта без ключа — "
+                        "задайте news.admin_key в data/.config.yaml"
+                    )
 
                 runner = web.AppRunner(app)
                 await runner.setup()
@@ -69,3 +185,106 @@ class SimpleHttpServer:
 
             self.logger.bind(tag=TAG).error(f"错误堆栈: {traceback.format_exc()}")
             raise
+
+    # --- Админка источников новостей (скилл core/skills/news.py) -----------
+    # GET доступны без ключа (read-only), POST требует X-Key/?key=, если
+    # задан news.admin_key; без ключа в конфиге всё открыто (warn в логе).
+
+    def _news_request_allowed(self, request) -> bool:
+        if not self._news_admin_key:
+            return True
+        key = request.headers.get("X-Key") or request.query.get("key") or ""
+        return key == self._news_admin_key
+
+    async def handle_news_source_page(self, request):
+        return web.Response(
+            text=NEWS_ADMIN_HTML, content_type="text/html", charset="utf-8"
+        )
+
+    async def handle_news_sources_get(self, request):
+        from core.skills.news import (
+            get_effective_default,
+            get_live_items_per_page,
+            list_sources,
+        )
+
+        payload = {"default": get_effective_default(), "sources": list_sources()}
+        items_per_page = get_live_items_per_page()
+        if items_per_page is not None:
+            payload["items_per_page"] = items_per_page
+        return web.json_response(payload)
+
+    async def handle_news_sources_post(self, request):
+        from core.skills.news import (
+            add_source,
+            get_effective_default,
+            is_builtin_source,
+            list_sources,
+            remove_source,
+            save_overlay,
+            set_default_source,
+        )
+
+        if not self._news_request_allowed(request):
+            return web.json_response(
+                {"ok": False, "error": "неверный ключ (заголовок X-Key или ?key=)"},
+                status=401,
+            )
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-объект"}, status=400
+            )
+        actions = [name for name in ("default", "add", "del") if name in payload]
+        if len(actions) != 1:
+            return web.json_response(
+                {"ok": False, "error": "нужно ровно одно поле: default, add или del"},
+                status=400,
+            )
+        action = actions[0]
+        try:
+            if action == "default":
+                if not set_default_source(payload["default"]):
+                    return web.json_response(
+                        {"ok": False, "error": "источник не найден"}, status=400
+                    )
+            elif action == "add":
+                entry = payload["add"]
+                if not isinstance(entry, dict):
+                    return web.json_response(
+                        {"ok": False, "error": "add: объект {name, url, count?}"},
+                        status=400,
+                    )
+                add_source(entry.get("name"), entry.get("url"), entry.get("count"))
+            else:
+                if is_builtin_source(payload.get("del")):
+                    return web.json_response(
+                        {"ok": False, "error": "встроенный источник удалить нельзя"},
+                        status=400,
+                    )
+                if not remove_source(payload.get("del")):
+                    return web.json_response(
+                        {"ok": False, "error": "источник не найден"}, status=400
+                    )
+            save_overlay()
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            self.logger.bind(tag=TAG).error(f"news admin: ошибка записи overlay: {exc!r}")
+            return web.json_response(
+                {"ok": False, "error": "не удалось сохранить data/news_sources.json"},
+                status=500,
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "action": action,
+                "default": get_effective_default(),
+                "sources": list_sources(),
+            }
+        )

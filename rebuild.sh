@@ -1,14 +1,47 @@
 #!/usr/bin/env bash
-# Пересборка голосового стека xiaozhi (tera-tts + xiaozhi-esp32-server).
-# Telegram-контейнеры не затрагиваются. Запуск: sudo bash /opt/xiaozhi/rebuild.sh
+# Пересборка голосового стека xiaozhi (tera-tts base+overlay + xiaozhi-esp32-server).
+# Telegram-контейнеры не затрагиваются. Запуск: sudo bash rebuild.sh (из корня репо)
 set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
-log "1/4: сборка образа tera-tts (фикс 500 на безбуквенных чанках)"
-docker build -t tera-tts:ready /opt/xiaozhi/tts
+log "=== xiaozhi rebuild из $REPO ==="
 
-log "2/4: пересоздание контейнера tera-tts"
+# --- 1/7: docker-сеть -------------------------------------------------------
+log "1/7: сеть xiaozhi-net"
+docker network create xiaozhi-net >/dev/null 2>&1 || true
+
+# --- 2/7: config-check ------------------------------------------------------
+log "2/7: проверка конфига"
+CONFIG="$REPO/server/data/.config.yaml"
+EXAMPLE="$REPO/server/data/.config.yaml.example"
+if [ ! -f "$CONFIG" ]; then
+  if [ -f "$EXAMPLE" ]; then
+    log "  .config.yaml отсутствует — копирую шаблон server/data/.config.yaml.example"
+    cp "$EXAMPLE" "$CONFIG"
+  else
+    log "ОШИБКА: нет ни .config.yaml, ни .config.yaml.example в server/data/"
+    log "Создайте конфиг вручную (см. README, раздел «Конфигурация»)."
+    exit 1
+  fi
+fi
+
+# --- 3/7: TTS base-образ ----------------------------------------------------
+log "3/7: tera-tts:base (первичная сборка, если образа нет)"
+if docker image inspect tera-tts:base >/dev/null 2>&1; then
+  log "  tera-tts:base уже есть — пропускаю сборку base"
+else
+  docker build -f "$REPO/tts/Dockerfile.base" -t tera-tts:base "$REPO/tts"
+fi
+
+# --- 4/7: TTS overlay -------------------------------------------------------
+log "4/7: tera-tts:ready (overlay поверх base)"
+docker build -t tera-tts:ready "$REPO/tts"
+
+# --- 5/7: пересоздание контейнера tera-tts ----------------------------------
+log "5/7: пересоздание контейнера tera-tts"
 docker rm -f tera-tts >/dev/null 2>&1 || true
 docker run -d --name tera-tts --restart=always \
   -p 127.0.0.1:8092:8092 \
@@ -16,18 +49,22 @@ docker run -d --name tera-tts --restart=always \
   tera-tts:ready >/dev/null
 docker network connect xiaozhi-net tera-tts 2>/dev/null || true
 
-log "3/4: сборка образа xiaozhi-esp32-server (pip/apt слои кешированы)"
-docker build -t xiaozhi-esp32-server:ru-backup /opt/xiaozhi/server
+# --- 6/7: rollback-тег + сборка server ---------------------------------------
+log "6/7: сборка xiaozhi-esp32-server (pip/apt слои кешированы)"
+docker tag xiaozhi-esp32-server:latest xiaozhi-esp32-server:ru-prev 2>/dev/null || true
+docker build -t xiaozhi-esp32-server:latest "$REPO/server"
 
-log "4/4: пересоздание контейнера xiaozhi-esp32-server"
+# --- 7/7: пересоздание контейнера xiaozhi-esp32-server ------------------------
+log "7/7: пересоздание контейнера xiaozhi-esp32-server"
 docker rm -f xiaozhi-esp32-server >/dev/null 2>&1 || true
 docker run -d --name xiaozhi-esp32-server --restart=always \
   --network=xiaozhi-net \
   --add-host=host.docker.internal:host-gateway \
   -p 8000:8000 -p 8003:8003 -p 8080:8080 \
-  -v /opt/xiaozhi/server/data:/opt/xiaozhi-esp32-server/data \
-  xiaozhi-esp32-server:ru-backup >/dev/null
+  -v "$REPO/server/data:/opt/xiaozhi-esp32-server/data" \
+  xiaozhi-esp32-server:latest >/dev/null
 
+# --- health-checks ----------------------------------------------------------
 log "ожидание tera-tts (загрузка модели при старте)..."
 ok=0
 for i in $(seq 1 90); do
