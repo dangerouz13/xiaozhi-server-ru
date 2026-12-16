@@ -201,23 +201,44 @@ class WaveSkill:
             raise
         return task.result()
 
-    async def _refill_sequence(self) -> bool:
-        """Fetch the next batch of wave tracks; False when the wave is over."""
+    async def _refill_sequence(self, max_retries: int = 5) -> bool:
+        """Fetch the next batch of wave tracks; False when the wave is over.
+
+        Retries on transient errors (429, network) with exponential backoff
+        so a single rate-limit blip doesn't kill the whole session.
+        """
         client = await self._get_client()
         if client is None or not self._session_id:
             return False
-        try:
-            res = await client.rotor_session_tracks(
-                self._session_id, queue=self._played_ids[-10:]
-            )
-            if res and res.sequence:
-                self._seq.extend(res.sequence)
-                if getattr(res, "batch_id", None):
-                    self._batch_id = res.batch_id
-                return True
-        except Exception as exc:
-            self._mark_rate_limited(exc)
-            logger.bind(tag=TAG).warning(f"YandexWave batch fetch failed: {repr(exc)}")
+        for attempt in range(max_retries):
+            try:
+                res = await client.rotor_session_tracks(
+                    self._session_id, queue=self._played_ids[-10:]
+                )
+                if res and res.sequence:
+                    self._seq.extend(res.sequence)
+                    if getattr(res, "batch_id", None):
+                        self._batch_id = res.batch_id
+                    return True
+                # Empty sequence = wave genuinely exhausted
+                return False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._mark_rate_limited(exc)
+                msg = repr(exc)
+                is_transient = ("429" in msg or "too-many-requests" in msg
+                               or "NetworkError" in msg or "Timeout" in msg)
+                if is_transient and attempt < max_retries - 1:
+                    delay = min(2 ** attempt * 2, 30)
+                    logger.bind(tag=TAG).warning(
+                        f"YandexWave batch fetch failed (attempt {attempt+1}/{max_retries}), "
+                        f"retrying in {delay}s: {msg}"
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.bind(tag=TAG).warning(f"YandexWave batch fetch failed: {msg}")
+                return False
         return False
 
     def _track_title(self, track) -> str:
@@ -230,7 +251,7 @@ class WaveSkill:
     async def _next_track_with_url(self) -> Optional[Tuple[object, str, str]]:
         """Pop the next playable track; returns (track, title, direct_url)."""
         attempts = 0
-        while attempts < 3:
+        while attempts < 5:
             attempts += 1
             while self._seq:
                 item = self._seq.pop(0)
