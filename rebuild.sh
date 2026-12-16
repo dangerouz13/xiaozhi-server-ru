@@ -44,6 +44,7 @@ fi
 
 if [ "$tts_skip" = "1" ]; then
   log "3-5/7: tera-tts работает исправно — пропускаю сборку base, overlay и пересоздание контейнера"
+  log "  WARNING: tera-tts ПРОПУЩЕН; если меняли файлы в tts/ — пересборка не выполнена, используйте: sudo FORCE_TTS=1 bash rebuild.sh"
 else
   log "3/7: tera-tts:base (первичная сборка, если образа нет)"
   if docker image inspect tera-tts:base >/dev/null 2>&1; then

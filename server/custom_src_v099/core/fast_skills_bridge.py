@@ -189,6 +189,10 @@ def try_handle_fast_skill_sync(conn, query: str) -> bool:
 
     sentence_id = getattr(conn, "sentence_id", None) or str(uuid.uuid4().hex)
     conn.sentence_id = sentence_id
+    # Хук в chat() срабатывает до обычного dialogue.put(role="user") (connection.py),
+    # поэтому фиксируем реплику пользователя здесь, иначе в истории LLM останутся
+    # подряд идущие assistant-сообщения (ломает строгих провайдеров и контекст).
+    conn.dialogue.put(Message(role="user", content=query))
     conn.dialogue.put(Message(role="assistant", content=reply))
     conn.tts.store_tts_text(sentence_id, reply)
     conn.tts.tts_text_queue.put(
