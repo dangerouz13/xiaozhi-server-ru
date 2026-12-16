@@ -42,7 +42,7 @@ xiaozhi-esp32-server:ru-backup (Docker, сеть xiaozhi-net)
 | `server/data/.config.yaml.example` | Шаблон конфигурации (модули VAD/ASR/LLM/TTS, плейсхолдеры ключей). Копируется в `server/data/.config.yaml`, который в `.gitignore` и в репозиторий не попадает |
 | `tts/server.py` | HTTP-сервер TeraTTS: `/tts` и `/voices`, чанкование текста (≤180 симв.), простановка ударений Silero-Stress, студийная FFmpeg-цепочка (highpass → EQ → компрессор → loudnorm), вывод 48 kHz WAV, фикс 500-ки на безбуквенных чанках |
 | `local-asr/app.py` | ASR на Vosk (`vosk-model-small-ru-0.22`) + голоспринт на `resemblyzer`: `/transcribe` возвращает `{text, speaker}` — распознаёт, КТО говорит (по образцам из `voices/*.wav`, порог схожести 0.72) |
-| `rebuild.sh` | Полная пересборка: образ `tera-tts:ready` → `xiaozhi-esp32-server:ru-backup`, пересоздание контейнеров, health-check (голоса TTS, OTA, контрольный синтез) |
+| `rebuild.sh` | Пересборка стека: TTS (base+overlay) пропускается, если `tera-tts` работает исправно (`FORCE_TTS=1` — форс), сборка `xiaozhi-esp32-server:latest` с rollback-тегом `ru-prev`, пересоздание контейнеров, health-check (голоса TTS, OTA, контрольный синтез) |
 
 ## Голосовые возможности
 
@@ -136,22 +136,29 @@ sudo bash rebuild.sh
 1. создаёт docker-сеть `xiaozhi-net` (идемпотентно);
 2. config-check: если `server/data/.config.yaml` отсутствует — копирует
    шаблон `server/data/.config.yaml.example` (или показывает инструкцию);
-3. собирает base-образ `tera-tts:base` из `tts/Dockerfile.base` **только если
-   его ещё нет** (тяжёлые слои torch/TeraTTS/Silero не перебираются повторно);
-4. собирает overlay `tera-tts:ready` из `tts/Dockerfile` поверх base;
-5. перед сборкой сервера делает rollback-тег
+3. если контейнер `tera-tts` запущен и `/voices` отвечает 200 — весь TTS-блок
+   (этапы base + overlay + пересоздание контейнера) **пропускается**, чтобы не
+   перезагружать модель на минуты; форс — `sudo FORCE_TTS=1 bash rebuild.sh`;
+   иначе собирает base-образ `tera-tts:base` (только если его ещё нет — тяжёлые
+   слои torch/TeraTTS/Silero не перебираются повторно) и overlay
+   `tera-tts:ready` из `tts/Dockerfile`;
+4. перед сборкой сервера делает rollback-тег
    `docker tag xiaozhi-esp32-server:latest xiaozhi-esp32-server:ru-prev`;
-6. собирает `xiaozhi-esp32-server:latest` из `server/Dockerfile`;
-7. пересоздаёт контейнеры `tera-tts` и `xiaozhi-esp32-server`
-   (data-volume — `$REPO/server/data`).
+5. собирает `xiaozhi-esp32-server:latest` из `server/Dockerfile`;
+6. пересоздаёт контейнер `xiaozhi-esp32-server` (data-volume —
+   `$REPO/server/data`) с **опубликованными портами** `-p 8000:8000
+   -p 8003:8003 -p 8080:8080` — без `-p` устройства не увидят сервер.
 
 Затем health-check: `/voices` у TTS, OTA `:8003/xiaozhi/ota/`, контрольный
 POST `/tts` (ожидаем WAV > 1000 байт). Скрипт идемпотентен — можно запускать
 повторно. Пересоздание контейнера рвёт активные WebSocket-сессии устройств
 (~60 сек доступны снова).
 
-Порты: `:8000` WebSocket устройства, `:8003` OTA, `:8080` HTTP-сервер,
-`:8092` TTS (bridge + `xiaozhi-net`), `:8091` локальный ASR (на хосте).
+Порты: `:8000` WebSocket устройства, `:8003` OTA, `:8080` HTTP-сервер —
+публикуются через `-p` в `rebuild.sh` (при ручном `docker run` не теряйте их:
+без проброса клиенты видят «сервер недоступен»); `:8092` TTS — только
+`127.0.0.1` (сервер ходит к нему по имени в `xiaozhi-net`, клиентам не нужен);
+`:8091` локальный ASR (на хосте).
 Прошивка ESP32 — отдельный процесс (watchdog-скрипт + надстройка `xiaozhi_test`).
 
 ### Проверка после деплоя

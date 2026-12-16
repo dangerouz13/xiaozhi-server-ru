@@ -5,6 +5,9 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# FORCE_TTS=1 — принудительно пересобрать tera-tts даже если он работает исправно
+FORCE_TTS="${FORCE_TTS:-0}"
+
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
 log "=== xiaozhi rebuild из $REPO ==="
@@ -28,26 +31,38 @@ if [ ! -f "$CONFIG" ]; then
   fi
 fi
 
-# --- 3/7: TTS base-образ ----------------------------------------------------
-log "3/7: tera-tts:base (первичная сборка, если образа нет)"
-if docker image inspect tera-tts:base >/dev/null 2>&1; then
-  log "  tera-tts:base уже есть — пропускаю сборку base"
-else
-  docker build -f "$REPO/tts/Dockerfile.base" -t tera-tts:base "$REPO/tts"
+# --- 3-5/7: TTS (base + overlay + контейнер) ---------------------------------
+# Если tera-tts уже работает исправно (контейнер запущен и /voices отвечает 200),
+# весь блок пропускается: пересоздание контейнера перезагружает модель на минуты.
+# FORCE_TTS=1 bash rebuild.sh — принудительная пересборка TTS.
+tts_skip=0
+if [ "$FORCE_TTS" != "1" ] \
+   && [ "$(docker inspect -f '{{.State.Running}}' tera-tts 2>/dev/null || echo false)" = "true" ] \
+   && [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8092/voices || true)" = "200" ]; then
+  tts_skip=1
 fi
 
-# --- 4/7: TTS overlay -------------------------------------------------------
-log "4/7: tera-tts:ready (overlay поверх base)"
-docker build -t tera-tts:ready "$REPO/tts"
+if [ "$tts_skip" = "1" ]; then
+  log "3-5/7: tera-tts работает исправно — пропускаю сборку base, overlay и пересоздание контейнера"
+else
+  log "3/7: tera-tts:base (первичная сборка, если образа нет)"
+  if docker image inspect tera-tts:base >/dev/null 2>&1; then
+    log "  tera-tts:base уже есть — пропускаю сборку base"
+  else
+    docker build -f "$REPO/tts/Dockerfile.base" -t tera-tts:base "$REPO/tts"
+  fi
 
-# --- 5/7: пересоздание контейнера tera-tts ----------------------------------
-log "5/7: пересоздание контейнера tera-tts"
-docker rm -f tera-tts >/dev/null 2>&1 || true
-docker run -d --name tera-tts --restart=always \
-  -p 127.0.0.1:8092:8092 \
-  --network bridge \
-  tera-tts:ready >/dev/null
-docker network connect xiaozhi-net tera-tts 2>/dev/null || true
+  log "4/7: tera-tts:ready (overlay поверх base)"
+  docker build -t tera-tts:ready "$REPO/tts"
+
+  log "5/7: пересоздание контейнера tera-tts"
+  docker rm -f tera-tts >/dev/null 2>&1 || true
+  docker run -d --name tera-tts --restart=always \
+    -p 127.0.0.1:8092:8092 \
+    --network bridge \
+    tera-tts:ready >/dev/null
+  docker network connect xiaozhi-net tera-tts 2>/dev/null || true
+fi
 
 # --- 6/7: rollback-тег + сборка server ---------------------------------------
 log "6/7: сборка xiaozhi-esp32-server (pip/apt слои кешированы)"
@@ -65,14 +80,16 @@ docker run -d --name xiaozhi-esp32-server --restart=always \
   xiaozhi-esp32-server:latest >/dev/null
 
 # --- health-checks ----------------------------------------------------------
-log "ожидание tera-tts (загрузка модели при старте)..."
-ok=0
-for i in $(seq 1 90); do
-  sleep 5
-  code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8092/voices || true)
-  if [ "$code" = "200" ]; then ok=1; log "tera-tts отвечает (через $((i*5)) сек)"; break; fi
-done
-[ "$ok" = "1" ] || { log "ОШИБКА: tera-tts не поднялся"; exit 1; }
+if [ "$tts_skip" = "0" ]; then
+  log "ожидание tera-tts (загрузка модели при старте)..."
+  ok=0
+  for i in $(seq 1 90); do
+    sleep 5
+    code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8092/voices || true)
+    if [ "$code" = "200" ]; then ok=1; log "tera-tts отвечает (через $((i*5)) сек)"; break; fi
+  done
+  [ "$ok" = "1" ] || { log "ОШИБКА: tera-tts не поднялся"; exit 1; }
+fi
 
 log "ожидание xiaozhi-esp32-server (OTA :8003)..."
 ok=0
