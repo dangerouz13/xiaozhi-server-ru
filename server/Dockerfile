@@ -1,15 +1,36 @@
 FROM ghcr.io/xinnan-tech/xiaozhi-esp32-server:server_0.9.9
 
-# Proxy for LLM API access (geo-blocked without it)
-ENV HTTP_PROXY=socks5h://172.23.0.1:5080
-ENV HTTPS_PROXY=socks5h://172.23.0.1:5080
-ENV ALL_PROXY=socks5h://172.23.0.1:5080
-ENV NO_PROXY=localhost,127.0.0.1
+# Прокси для внешних API (LLM/Яндекс/yt-dlp) задаётся при СБОРКЕ, а не зашит в
+# образ: пустое значение = прямой доступ. rebuild.sh сам подставляет
+# socks5h://172.23.0.1:5080, если этот прокси достижим с хоста (сервер xiaozhi),
+# иначе собирает без прокси (хостинг с прямым доступом к API).
+# Явно: docker build --build-arg XZ_HTTP_PROXY=socks5h://host:port ...
+ARG XZ_HTTP_PROXY=
+ENV HTTP_PROXY=${XZ_HTTP_PROXY} \
+    HTTPS_PROXY=${XZ_HTTP_PROXY} \
+    ALL_PROXY=${XZ_HTTP_PROXY} \
+    NO_PROXY=localhost,127.0.0.1,host.docker.internal,tera-tts \
+    http_proxy=${XZ_HTTP_PROXY} \
+    https_proxy=${XZ_HTTP_PROXY} \
+    all_proxy=${XZ_HTTP_PROXY} \
+    no_proxy=localhost,127.0.0.1,host.docker.internal,tera-tts
 
 ENV TZ=Europe/Moscow
 WORKDIR /opt/xiaozhi-esp32-server
 
-RUN pip install --no-cache-dir yt-dlp yandex-music socksio && apt update && apt install -y curl
+# Индекс PyPI: пустой = из pip.conf базового образа (mirrors.aliyun.com).
+# rebuild.sh при сборке без прокси передаёт https://pypi.org/simple.
+ARG XZ_PIP_INDEX_URL=
+RUN set -eu; \
+    if [ -n "${XZ_PIP_INDEX_URL}" ]; then \
+        pip install --no-cache-dir --timeout 60 --retries 3 \
+            --index-url "${XZ_PIP_INDEX_URL}" yt-dlp yandex-music socksio; \
+    else \
+        pip install --no-cache-dir --timeout 60 --retries 3 \
+            yt-dlp yandex-music socksio \
+        || pip install --no-cache-dir --timeout 60 --retries 3 \
+            --index-url https://pypi.org/simple yt-dlp yandex-music socksio; \
+    fi
 
 COPY custom_src_v099/core/providers/llm/openai/openai.py /opt/xiaozhi-esp32-server/core/providers/llm/openai/openai.py
 COPY custom_src_v099/core/providers/asr/ /opt/xiaozhi-esp32-server/core/providers/asr/

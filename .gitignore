@@ -28,3 +28,6 @@ server/data/
 
 # Runtime-состояние скилла «Новости» (пишет админка /news/source на сервере)
 server/data/news_sources.json
+
+# Настройки агента — не в гите
+AGENTS.md

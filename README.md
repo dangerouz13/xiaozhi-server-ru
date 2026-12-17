@@ -174,29 +174,24 @@ docker exec -w /opt/xiaozhi-esp32-server -e PYTHONPATH=/opt/xiaozhi-esp32-server
 проверяют роутинг фраз, полные циклы (сессия → фидбеки → дозагрузка →
 graceful stop) и отсутствие «утечки» фраз между скиллами.
 
-## Прокси в `server/Dockerfile` — обязательно к проверке
+## Прокси (build-arg, не зашит в образ)
 
-В `server/Dockerfile` зашиты переменные прокси для внешних API
-(Gemini/Groq/OpenAI/Яндекс/yt-dlp):
+Прокси для внешних API (LLM/Яндекс/yt-dlp) задаётся при сборке через `ARG`
+`XZ_HTTP_PROXY` (см. `server/Dockerfile`) и попадает в ENV контейнера
+(`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` + lowercase-варианты, `NO_PROXY`
+включает `localhost,127.0.0.1,host.docker.internal,tera-tts` — внутренние
+сервисы идут мимо прокси).
 
-```dockerfile
-ENV HTTP_PROXY="socks5h://172.23.0.1:5080" \
-    HTTPS_PROXY="socks5h://172.23.0.1:5080" \
-    ALL_PROXY="socks5h://172.23.0.1:5080" \
-    NO_PROXY="localhost,127.0.0.1" \
-    http_proxy="socks5h://172.23.0.1:5080" \
-    https_proxy="socks5h://172.23.0.1:5080" \
-    all_proxy="socks5h://172.23.0.1:5080" \
-    no_proxy="localhost,127.0.0.1"
-```
-
-- Если сервер стоит на **хостинге с прямым доступом к LLM API** (как
-  правило, зарубежном) — этот блок нужно **ОБЯЗАТЕЛЬНО удалить** перед
-  сборкой образа, иначе весь трафик уйдёт в несуществующий прокси и
-  сервер не сможет ходить в API.
-- Если прямой доступ **недоступен** (например, сервер в РФ) — оставьте
-  блок и впишите **адрес своего прокси** вместо `172.23.0.1:5080`
-  (адрес должен быть достижим из docker-сети контейнера).
+- `rebuild.sh` сам проверяет, достижим ли `172.23.0.1:5080` (SOCKS5 хоста
+  сервера xiaozhi): если да — собирает с `socks5h://172.23.0.1:5080`,
+  если нет (другой хостинг с прямым доступом к API) — собирает без прокси
+  и ставит pip-пакеты с `https://pypi.org/simple` (зеркало aliyun из
+  базового образа без прокси может не отвечать).
+- Явное управление: `XZ_PROXY=socks5h://host:port bash rebuild.sh`
+  (адрес должен быть достижим из docker-сети контейнера) или
+  `XZ_PROXY= bash rebuild.sh` — принудительно без прокси.
+- Ручная сборка: `docker build --build-arg XZ_HTTP_PROXY=socks5h://host:port -t xiaozhi-esp32-server:latest server/`
+  (без `--build-arg` — прямой доступ).
 
 ## Конфигурация: куда и какие ключи добавлять
 

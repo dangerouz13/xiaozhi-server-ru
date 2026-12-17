@@ -10,6 +10,24 @@ FORCE_TTS="${FORCE_TTS:-0}"
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
+# Прокси для внешних API (LLM/Яндекс/yt-dlp) на сервере xiaozhi:
+# socks5h://172.23.0.1:5080 (хост со стороны docker-моста, см. Dockerfile).
+# На другой машине этот адрес недоступен — собираем/запускаем без прокси.
+# Переопределение: XZ_PROXY=socks5h://host:port bash rebuild.sh (XZ_PROXY= — выкл.).
+if [ -z "${XZ_PROXY+x}" ]; then
+  if command -v timeout >/dev/null 2>&1 \
+     && timeout 2 bash -c 'exec 3<>/dev/tcp/172.23.0.1/5080' 2>/dev/null; then
+    XZ_PROXY="socks5h://172.23.0.1:5080"
+  else
+    XZ_PROXY=""
+  fi
+fi
+if [ -n "$XZ_PROXY" ]; then
+  log "прокси: $XZ_PROXY"
+else
+  log "прокси: не используется (прямой доступ к внешним API)"
+fi
+
 log "=== xiaozhi rebuild из $REPO ==="
 
 # --- 1/7: docker-сеть -------------------------------------------------------
@@ -66,9 +84,16 @@ else
 fi
 
 # --- 6/7: rollback-тег + сборка server ---------------------------------------
-log "6/7: сборка xiaozhi-esp32-server (pip/apt слои кешированы)"
+log "6/7: сборка xiaozhi-esp32-server (pip-слой кеширован при тех же build-args)"
 docker tag xiaozhi-esp32-server:latest xiaozhi-esp32-server:ru-prev 2>/dev/null || true
-docker build -t xiaozhi-esp32-server:latest "$REPO/server"
+build_args=(--build-arg "XZ_HTTP_PROXY=$XZ_PROXY")
+if [ -z "$XZ_PROXY" ]; then
+  # Без прокси зеркало aliyun из базового образа обычно недоступно — PyPI напрямую
+  build_args+=(--build-arg "XZ_PIP_INDEX_URL=${XZ_PIP_INDEX_URL:-https://pypi.org/simple}")
+elif [ -n "${XZ_PIP_INDEX_URL:-}" ]; then
+  build_args+=(--build-arg "XZ_PIP_INDEX_URL=$XZ_PIP_INDEX_URL")
+fi
+docker build -t xiaozhi-esp32-server:latest "${build_args[@]}" "$REPO/server"
 
 # --- 7/7: пересоздание контейнера xiaozhi-esp32-server ------------------------
 log "7/7: пересоздание контейнера xiaozhi-esp32-server"
