@@ -15,6 +15,8 @@ local-asr/voices_large/
 *.bak-dec14b
 *.tmp
 /tmp/
+opencode.json
+*opencode.json
 
 # ОС
 .DS_Store

@@ -5,6 +5,7 @@ import re
 import json
 import asyncio
 import uuid
+import concurrent.futures
 from typing import Optional
 from config.logger import setup_logging
 from core.providers.tts.dto.dto import ContentType, SentenceType, TTSMessageDTO
@@ -33,10 +34,15 @@ news_skill = NewsSkill(
     default_source_key=resolve_default_source(_news_config.get("default_source"))
 )
 
+# Прощание — только как финальная реплика короткого ответа: «пока» бывает
+# союзом («Пока идёт дождь, ...») в любом длинном ответе LLM, и прежний
+# поиск по всему тексту закрывал сессию посреди разговора.
 _FAREWELL_RE = re.compile(
-    r"\b(?:до скорого|до встречи|хорошего дня|всего доброго|пока|до свидания)\b",
+    r"\b(?:до скорого|до встречи|хорошего дня|всего доброго|пока|до свидания)\b"
+    r"[\s!.,…]*$",
     re.IGNORECASE,
 )
+_FAREWELL_MAX_LEN = 120
 
 _WORDS_TO_NUM = {
     "ноль": 0, "нуль": 0,
@@ -51,7 +57,10 @@ _WORDS_TO_NUM = {
 
 
 def _is_farewell(reply: str) -> bool:
-    return bool(_FAREWELL_RE.search(reply or ""))
+    text = (reply or "").strip()
+    if not text or len(text) > _FAREWELL_MAX_LEN:
+        return False
+    return bool(_FAREWELL_RE.search(text))
 
 
 def _parse_volume_command(text: str, current_vol: int) -> Optional[int]:
@@ -80,9 +89,19 @@ def _parse_volume_command(text: str, current_vol: int) -> Optional[int]:
 
 
 async def _apply_volume(vol: int, conn=None) -> str:
-    music_skill.volume = vol
-    radio_skill.volume = vol
-    wave_skill.volume = vol
+    # set_volume меняет громкость и у уже играющего потока (перезапуск
+    # ffmpeg с новой громкостью), а не только поле volume на будущее.
+    for skill in (music_skill, radio_skill, wave_skill):
+        setter = getattr(skill, "set_volume", None)
+        if setter is None:
+            skill.volume = vol
+            continue
+        try:
+            await setter(vol, conn=conn)
+        except Exception as exc:
+            logger.bind(tag=TAG).warning(
+                f"{skill.__class__.__name__}.set_volume error: {repr(exc)}"
+            )
 
     mcp_client = getattr(conn, "mcp_client", None) if conn is not None else None
     if conn is not None and mcp_client is not None:
@@ -176,7 +195,17 @@ def try_handle_fast_skill_sync(conn, query: str) -> bool:
         future = asyncio.run_coroutine_threadsafe(
             route_fast_skills(query, conn=conn), conn.loop
         )
+    except Exception as exc:
+        logger.bind(tag=TAG).warning(f"route_fast_skills submit failed: {repr(exc)}")
+        return False
+    try:
         reply = future.result(timeout=15.0)
+    except concurrent.futures.TimeoutError:
+        # Отменяем корутину: иначе она продолжит работу в conn.loop уже после
+        # того, как запрос ушёл в LLM, и может запустить второй ответ/стрим.
+        future.cancel()
+        logger.bind(tag=TAG).warning("route_fast_skills timeout 15s — задача отменена")
+        return False
     except Exception as exc:
         logger.bind(tag=TAG).warning(f"route_fast_skills failed: {repr(exc)}")
         return False

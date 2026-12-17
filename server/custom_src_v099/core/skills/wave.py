@@ -10,6 +10,7 @@ from core.handle.sendAudioHandle import (
     send_display_message,
     send_tts_message,
 )
+from core.skills._common import RateLimitCooldown, conn_alive, is_rate_limit_error
 
 TAG = __name__
 logger = setup_logging()
@@ -46,7 +47,7 @@ class WaveSkill:
         self.playing: bool = False
         self._client = None
         self._token: str = self._load_ym_token()
-        self._rate_limited: bool = False
+        self._rate_guard = RateLimitCooldown()
         self._session_id: Optional[str] = None
         self._batch_id: Optional[str] = None
         self._seq: List = []
@@ -55,6 +56,7 @@ class WaveSkill:
         self._stream_task: Optional[asyncio.Task] = None
         self._stream_proc: Optional[asyncio.subprocess.Process] = None
         self._skip_request: bool = False
+        self._volume_restart: bool = False
         self._dislike_pending: bool = False
         self._conn: Optional[object] = None
 
@@ -83,7 +85,7 @@ class WaveSkill:
         return ""
 
     async def _get_client(self):
-        if not self._token or YandexClientAsync is None or self._rate_limited:
+        if not self._token or YandexClientAsync is None or self._rate_guard.limited:
             return None
         if self._client is None:
             try:
@@ -92,16 +94,19 @@ class WaveSkill:
                 self._client = client
             except Exception as exc:
                 msg = repr(exc)
-                if "too-many-requests" in msg or "429" in msg:
-                    self._rate_limited = True
-                logger.bind(tag=TAG).warning(f"YandexWave init failed: {msg}")
+                if is_rate_limit_error(exc):
+                    cooldown = self._rate_guard.mark()
+                    logger.bind(tag=TAG).warning(
+                        f"YandexWave init rate-limited, cooldown {cooldown:.0f}s: {msg}"
+                    )
+                else:
+                    logger.bind(tag=TAG).warning(f"YandexWave init failed: {msg}")
                 return None
         return self._client
 
     def _mark_rate_limited(self, exc) -> None:
-        msg = repr(exc)
-        if "too-many-requests" in msg or "429" in msg:
-            self._rate_limited = True
+        if is_rate_limit_error(exc):
+            self._rate_guard.mark()
 
     async def _feedback(self, client, coro_name: str, *args, **kwargs):
         """Rotor feedback is best-effort: a failed call must never stop music."""
@@ -112,20 +117,13 @@ class WaveSkill:
             logger.bind(tag=TAG).warning(f"YandexWave feedback {coro_name} failed: {repr(exc)}")
 
     def _conn_alive(self, conn) -> bool:
-        """WS-close never sets client_abort (only abortHandle writes it), so a
-        worker on a closed conn used to keep playing=True forever and the new
-        session only heard «Моя волна уже играет» instead of starting playback."""
-        ws = getattr(conn, "websocket", None)
-        if ws is None:
-            return True
-        try:
-            return bool(getattr(ws, "open", True))
-        except Exception:
-            return False
+        """Живо ли WS-соединение (см. core.skills._common.conn_alive)."""
+        return conn_alive(conn)
 
     async def stop_stream(self):
         self.playing = False
         self._skip_request = False
+        self._volume_restart = False
         self._dislike_pending = False
         self._current = None
         self._session_id = None
@@ -331,7 +329,6 @@ class WaveSkill:
         frame_ms = 60
         samples_per_frame = int(sample_rate * frame_ms / 1000)
         bytes_per_frame = samples_per_frame * channels * 2
-        vol_factor = max(0.0, min(1.5, (self.volume / 100.0) ** 1.5))
 
         try:
             encoder = opuslib_next.Encoder(
@@ -385,6 +382,9 @@ class WaveSkill:
                     self._session_id, track.id, self._batch_id,
                 )
 
+                # Громкость фиксируется на трек (а не на всю сессию), чтобы
+                # смена громкости применялась со следующего трека.
+                vol_factor = max(0.0, min(1.5, (self.volume / 100.0) ** 1.5))
                 cmd = [
                     "ffmpeg",
                     "-loglevel", "error",
@@ -435,6 +435,12 @@ class WaveSkill:
                             break
                         if self._skip_request:
                             stop_reason = "skip"
+                            break
+                        if self._volume_restart:
+                            # Смена громкости: обрываем трек без skip-фидбека,
+                            # следующий пойдёт уже с новым vol_factor.
+                            self._volume_restart = False
+                            stop_reason = "volume"
                             break
                         if _queue_depth(conn) >= LOOKAHEAD_PACKETS:
                             await asyncio.sleep(0.02)
@@ -561,12 +567,21 @@ class WaveSkill:
         self._seq = list(session.sequence or [])
         self._played_ids = []
         self._skip_request = False
+        self._volume_restart = False
         self._dislike_pending = False
         self.playing = True
         self._conn = conn
         if conn is not None and getattr(conn, "loop", None) and not conn.loop.is_closed():
             self._stream_task = conn.loop.create_task(self._worker(conn))
         return "Включаю мою волну Яндекс Музыки."
+
+    async def set_volume(self, vol: int, conn=None) -> None:
+        self.volume = max(0, min(100, int(vol)))
+        # Громкость фиксируется при старте ffmpeg на каждом треке: чтобы
+        # применить её сразу, мягко завершаем текущий трек (без skip-фидбека
+        # и дислайка) — волна продолжит следующим уже с новой громкостью.
+        if self.playing and self._current:
+            self._volume_restart = True
 
     async def handle(self, text: str, conn=None) -> Optional[str]:
         t = re.sub(r"\s+", " ", (text or "").lower().strip())
@@ -575,6 +590,17 @@ class WaveSkill:
         # only hear «Моя волна уже играет». A new connection takes the skill over.
         if self.playing and conn is not None and self._conn is not conn:
             await self.stop_stream()
+        # Recover playing state after reconnect: if stream task is alive,
+        # the old worker is still feeding audio — treat as playing. Только
+        # если поток реально на этом же живом соединении, иначе это зомби.
+        if (
+            not self.playing
+            and self._stream_task
+            and not self._stream_task.done()
+            and self._conn is conn
+            and conn_alive(conn)
+        ):
+            self.playing = True
         has_wave = bool(re.search(r"волн[ауые]", t))
         if not has_wave and not self.playing:
             return None

@@ -11,6 +11,7 @@ from core.handle.sendAudioHandle import (
     send_display_message,
 )
 from core.providers.tts.dto.dto import SentenceType
+from core.skills._common import conn_alive
 
 TAG = __name__
 logger = setup_logging()
@@ -134,6 +135,8 @@ class RadioSkill:
         while asyncio.get_running_loop().time() < deadline:
             if getattr(conn, "client_abort", False):
                 return
+            if not conn_alive(conn):
+                return
             if getattr(conn, "music_tts_pending", False):
                 await asyncio.sleep(0.1)
                 continue
@@ -154,6 +157,8 @@ class RadioSkill:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             if getattr(conn, "client_abort", False):
+                return
+            if not conn_alive(conn):
                 return
             await sendAudio(conn, [silent_pkt])
             await asyncio.sleep(0.06)
@@ -243,6 +248,10 @@ class RadioSkill:
                     if getattr(conn, "client_abort", False):
                         aborted = True
                         stop_reason = "client_abort"
+                        break
+                    if not conn_alive(conn):
+                        aborted = True
+                        stop_reason = "conn_closed"
                         break
                     if getattr(conn, "stop_event", None) and conn.stop_event.is_set():
                         stop_reason = "stop_event"
@@ -354,6 +363,15 @@ class RadioSkill:
         if conn is not None and getattr(conn, "loop", None) and not conn.loop.is_closed():
             self._stream_task = conn.loop.create_task(self._stream_worker(conn, station))
         return f"Включаю радио {station['name']}."
+
+    async def set_volume(self, vol: int, conn=None) -> None:
+        """Живой поток нельзя перемотать — перезапускаем станцию с новой
+        громкостью (vol_factor фиксируется при старте ffmpeg)."""
+        self.volume = max(0, min(100, int(vol)))
+        if self.playing and self.stations:
+            station = self.stations[self.index] if 0 <= self.index < len(self.stations) else self.stations[0]
+            if conn is not None:
+                await self._start_station(conn, station)
 
     def _extract_station_query(self, text: str) -> Optional[str]:
         m = re.search(r"(?:включи|поставь|запусти)\s+радио\s+(.+)", text)

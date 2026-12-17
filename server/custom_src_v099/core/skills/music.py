@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import random
 import asyncio
 from typing import List, Dict, Optional, Tuple
 import opuslib_next
@@ -10,6 +11,7 @@ from core.handle.sendAudioHandle import (
     send_display_message,
     send_tts_message,
 )
+from core.skills._common import RateLimitCooldown, conn_alive, is_rate_limit_error
 
 TAG = __name__
 logger = setup_logging()
@@ -50,8 +52,12 @@ class MusicSkill:
         self._stream_proc: Optional[asyncio.subprocess.Process] = None
         self._ym_client = None
         self._ym_token = self._load_ym_token()
-        self._ym_rate_limited: bool = False
+        self._rate_guard = RateLimitCooldown()
         self._resolve_cache: Dict[str, Tuple[str, str]] = {}
+        self._current_track_id: Optional[str] = None
+        # Поколение потока: старый воркер после рестарта (смена громкости,
+        # ручной запуск) не должен сбрасывать состояние нового.
+        self._stream_gen: int = 0
 
     def _load_ym_token(self) -> str:
         env_tok = os.getenv("YANDEX_MUSIC_TOKEN", "").strip()
@@ -78,7 +84,7 @@ class MusicSkill:
         return ""
 
     async def _get_ym_client(self):
-        if not self._ym_token or YandexClientAsync is None or self._ym_rate_limited:
+        if not self._ym_token or YandexClientAsync is None or self._rate_guard.limited:
             return None
         if self._ym_client is None:
             try:
@@ -87,16 +93,20 @@ class MusicSkill:
                 self._ym_client = client
             except Exception as exc:
                 msg = repr(exc)
-                if "too-many-requests" in msg or "429" in msg:
-                    self._ym_rate_limited = True
-                logger.bind(tag=TAG).warning(f"YandexMusic init failed: {msg}")
+                if is_rate_limit_error(exc):
+                    cooldown = self._rate_guard.mark()
+                    logger.bind(tag=TAG).warning(
+                        f"YandexMusic init rate-limited, cooldown {cooldown:.0f}s: {msg}"
+                    )
+                else:
+                    logger.bind(tag=TAG).warning(f"YandexMusic init failed: {msg}")
                 return None
         return self._ym_client
 
     async def _resolve_yandex_music(
         self, query: str, exclude_title: Optional[str] = None
     ) -> Optional[Tuple[str, str]]:
-        if self._ym_rate_limited:
+        if self._rate_guard.limited:
             return None
         client = await self._get_ym_client()
         if client is None:
@@ -144,15 +154,20 @@ class MusicSkill:
             )[0]
             direct_url = await best.get_direct_link_async()
             if direct_url and direct_url.startswith("http"):
+                self._current_track_id = getattr(track, "id", None)
                 logger.bind(tag=TAG).info(
                     f"MusicSkill [YandexMusic] '{query}' -> '{title}'"
                 )
                 return title, direct_url
         except Exception as exc:
             msg = repr(exc)
-            if "too-many-requests" in msg or "429" in msg:
-                self._ym_rate_limited = True
-            logger.bind(tag=TAG).warning(f"YandexMusic resolve error: {msg}")
+            if is_rate_limit_error(exc):
+                cooldown = self._rate_guard.mark()
+                logger.bind(tag=TAG).warning(
+                    f"YandexMusic resolve rate-limited, cooldown {cooldown:.0f}s: {msg}"
+                )
+            else:
+                logger.bind(tag=TAG).warning(f"YandexMusic resolve error: {msg}")
         return None
 
     async def _resolve_yt_dlp(
@@ -211,6 +226,122 @@ class MusicSkill:
 
         return None
 
+    def _track_title(self, track) -> str:
+        """Название вида «Исполнитель - Трек».
+
+        TrackShort (users_likes_tracks) не имеет artists/title — вызывающий
+        код обязан передавать полный Track, здесь же только защита от None.
+        """
+        artists = ""
+        try:
+            artists = ", ".join(
+                a.name for a in (getattr(track, "artists", None) or []) if getattr(a, "name", None)
+            )
+        except Exception:
+            artists = ""
+        title = getattr(track, "title", "") or ""
+        return f"{artists} - {title}".strip(" -") or "трек"
+
+    async def _track_url(self, track) -> Optional[str]:
+        """Get the best-quality direct stream URL for a track object."""
+        try:
+            infos = await track.get_download_info_async()
+            if not infos:
+                return None
+            mp3_infos = [d for d in infos if getattr(d, "codec", "") == "mp3"]
+            best = sorted(
+                mp3_infos or infos,
+                key=lambda x: getattr(x, "bitrate_in_kbps", 0) or 0,
+                reverse=True,
+            )[0]
+            url = await best.get_direct_link_async()
+            if url and url.startswith("http"):
+                return url
+        except Exception as exc:
+            msg = repr(exc)
+            if is_rate_limit_error(exc):
+                self._rate_guard.mark()
+            logger.bind(tag=TAG).warning(f"MusicSkill track url error: {msg}")
+        return None
+
+    async def _resolve_from_likes(self, exclude_title: Optional[str] = None) -> Optional[Tuple[str, str]]:
+        """Pick a random track from the user's 'likes' list.
+
+        users_likes_tracks() возвращает TracksList (поле .tracks — список
+        TrackShort), а не список треков: у TrackShort нет artists/title,
+        полный трек лежит в .track либо догружается fetch_track_async().
+        """
+        client = await self._get_ym_client()
+        if client is None:
+            return None
+        try:
+            likes = await client.users_likes_tracks()
+            shorts = list(getattr(likes, "tracks", None) or [])
+            if not shorts:
+                return None
+            norm_excl = (exclude_title or "").strip().lower()
+            random.shuffle(shorts)
+            for short in shorts[:10]:
+                track = getattr(short, "track", None)
+                if track is None:
+                    try:
+                        track = await short.fetch_track_async()
+                    except Exception as exc:
+                        if is_rate_limit_error(exc):
+                            self._rate_guard.mark()
+                            logger.bind(tag=TAG).warning(
+                                f"MusicSkill likes fetch rate-limited: {repr(exc)}"
+                            )
+                            return None
+                        continue
+                if track is None:
+                    continue
+                title = self._track_title(track)
+                if norm_excl and title.lower() == norm_excl:
+                    continue
+                url = await self._track_url(track)
+                if url:
+                    self._current_track_id = getattr(track, "id", None)
+                    logger.bind(tag=TAG).info(f"MusicSkill [likes] -> '{title}'")
+                    return title, url
+        except Exception as exc:
+            msg = repr(exc)
+            if is_rate_limit_error(exc):
+                self._rate_guard.mark()
+            logger.bind(tag=TAG).warning(f"MusicSkill likes resolve error: {msg}")
+        return None
+
+    async def _resolve_similar(self, exclude_title: Optional[str] = None) -> Optional[Tuple[str, str]]:
+        """Find a track similar to the currently playing one."""
+        if not self._current_track_id:
+            return None
+        client = await self._get_ym_client()
+        if client is None:
+            return None
+        try:
+            # ym>=3: tracks_similar(track_id) — ОДИН id, результат
+            # SimilarTracks с полем .similar_tracks (раньше передавали список).
+            similar = await client.tracks_similar(self._current_track_id)
+            tracks = list(getattr(similar, "similar_tracks", None) or [])
+            if not tracks:
+                return None
+            norm_excl = (exclude_title or "").strip().lower()
+            for track in tracks[:10]:
+                title = self._track_title(track)
+                if norm_excl and title.lower() == norm_excl:
+                    continue
+                url = await self._track_url(track)
+                if url:
+                    self._current_track_id = getattr(track, "id", None)
+                    logger.bind(tag=TAG).info(f"MusicSkill [similar] -> '{title}'")
+                    return title, url
+        except Exception as exc:
+            msg = repr(exc)
+            if is_rate_limit_error(exc):
+                self._rate_guard.mark()
+            logger.bind(tag=TAG).warning(f"MusicSkill similar resolve error: {msg}")
+        return None
+
     async def stop_stream(self, save_pause: bool = False):
         was_playing = self.playing
         current_track = (
@@ -244,6 +375,8 @@ class MusicSkill:
         await asyncio.sleep(1.2)
         while asyncio.get_running_loop().time() < deadline:
             if getattr(conn, "client_abort", False):
+                return
+            if not conn_alive(conn):
                 return
             if getattr(conn, "music_tts_pending", False):
                 await asyncio.sleep(0.1)
@@ -281,6 +414,9 @@ class MusicSkill:
                     if getattr(conn, "client_abort", False):
                         task.cancel()
                         return None
+                    if not conn_alive(conn):
+                        task.cancel()
+                        return None
                     await sendAudio(conn, [silent_pkt])
                     if loop.time() > deadline:
                         return await task
@@ -293,28 +429,38 @@ class MusicSkill:
         # Track eof: continue with the next track without ever letting the
         # device see a TTS stop (stop would drop it into Listening mid-music).
         # Silence is pumped while the next track is being resolved.
+        # Priority: similar-to-current > search-by-last-query > likes.
         handed_off = False
+        gen = self._stream_gen
         try:
             if getattr(conn, "client_abort", False):
                 return
-            base = self.last_query or "популярная музыка"
             current_title = current_track.get("title", "")
+            # 1) Similar to the track that just finished (most relevant)
             resolved = await self._silence_while(
                 conn,
-                self._resolve_track(
-                    base, bypass_cache=True, exclude_title=current_title
-                ),
+                self._resolve_similar(exclude_title=current_title),
             )
+            # 2) Search by original query (fallback)
             if not resolved and not getattr(conn, "client_abort", False):
+                base = self.last_query or "популярная музыка"
                 resolved = await self._silence_while(
                     conn,
                     self._resolve_track(
-                        f"{base} популярное",
-                        bypass_cache=True,
-                        exclude_title=current_title,
+                        base, bypass_cache=True, exclude_title=current_title
                     ),
                 )
-            if resolved and not getattr(conn, "client_abort", False):
+            # 3) Random from user's likes (last resort)
+            if not resolved and not getattr(conn, "client_abort", False):
+                resolved = await self._silence_while(
+                    conn,
+                    self._resolve_from_likes(exclude_title=current_title),
+                )
+            if (
+                resolved
+                and not getattr(conn, "client_abort", False)
+                and gen == self._stream_gen
+            ):
                 title, url = resolved
                 track = {"title": title, "url": url}
                 self.playlist.append(track)
@@ -322,8 +468,15 @@ class MusicSkill:
                 self.playing = True
                 self.position_sec = 0.0
                 if conn is not None and getattr(conn, "loop", None) and not conn.loop.is_closed():
+                    self._stream_gen += 1
                     self._stream_task = conn.loop.create_task(
-                        self._stream_worker(conn, track, start_sec=0.0, wait_tts=False)
+                        self._stream_worker(
+                            conn,
+                            track,
+                            start_sec=0.0,
+                            wait_tts=False,
+                            gen=self._stream_gen,
+                        )
                     )
                     handed_off = True
         except asyncio.CancelledError:
@@ -331,7 +484,7 @@ class MusicSkill:
         except Exception as exc:
             logger.bind(tag=TAG).warning(f"Music auto-next error: {repr(exc)}")
         finally:
-            if not handed_off and conn is not None:
+            if not handed_off and conn is not None and gen == self._stream_gen:
                 # No continuation: release the music flag and let device listen.
                 self.playing = False
                 conn.music_skill_playing = False
@@ -341,7 +494,12 @@ class MusicSkill:
                     pass
 
     async def _stream_worker(
-        self, conn, track: Dict[str, str], start_sec: float = 0.0, wait_tts: bool = True
+        self,
+        conn,
+        track: Dict[str, str],
+        start_sec: float = 0.0,
+        wait_tts: bool = True,
+        gen: Optional[int] = None,
     ):
         if wait_tts:
             try:
@@ -428,6 +586,9 @@ class MusicSkill:
                     aborted_by_user = True
                     stop_reason = "client_abort"
                     break
+                if not conn_alive(conn):
+                    stop_reason = "conn_closed"
+                    break
                 if getattr(conn, "stop_event", None) and conn.stop_event.is_set():
                     stop_reason = "stop_event"
                     break
@@ -488,14 +649,19 @@ class MusicSkill:
                     pass
             if self._stream_proc is proc:
                 self._stream_proc = None
+            # Поколение сменилось = поток уже перезапущен (смена громкости,
+            # ручной запуск): новый воркер владеет устройством, старый не
+            # должен слать TTS «stop» и сбрасывать playing/флаги.
+            is_current = gen is None or gen == self._stream_gen
             handoff = (
-                stop_reason == "eof"
+                is_current
+                and stop_reason == "eof"
                 and self.playing
                 and conn is not None
                 and getattr(conn, "loop", None) is not None
                 and not conn.loop.is_closed()
             )
-            if conn is not None:
+            if conn is not None and is_current:
                 if handoff:
                     # Keep the music flag set and do NOT send stop:
                     # _auto_next_on_eof pumps silence until the next
@@ -514,9 +680,14 @@ class MusicSkill:
                 f"Music stream stopped: '{track['title']}' at {played_sec:.1f}s "
                 f"(aborted={aborted_by_user}, reason={stop_reason}, rc={rc})"
             )
+            if not is_current:
+                return
             if aborted_by_user:
                 self.playing = False
                 self.paused_track = track
+            elif stop_reason in ("conn_closed",):
+                self.playing = False
+                self.paused_track = None
             elif stop_reason == "eof" and self.playing:
                 self.playing = False
                 if handoff:
@@ -534,6 +705,8 @@ class MusicSkill:
         start_sec: float = 0.0,
         wait_tts: bool = True,
     ) -> str:
+        self._stream_gen += 1
+        gen = self._stream_gen
         await self.stop_stream(save_pause=False)
         # Only one stream can own the device at a time.
         try:
@@ -550,10 +723,34 @@ class MusicSkill:
         if conn is not None and getattr(conn, "loop", None) and not conn.loop.is_closed():
             self._stream_task = conn.loop.create_task(
                 self._stream_worker(
-                    conn, track, start_sec=self.position_sec, wait_tts=wait_tts
+                    conn, track, start_sec=self.position_sec, wait_tts=wait_tts, gen=gen
                 )
             )
         return f"{reply_prefix}: {track['title']}."
+
+    async def set_volume(self, vol: int, conn=None) -> None:
+        """Меняет громкость, в том числе для уже играющего потока.
+
+        vol_factor фиксируется в момент старта ffmpeg, поэтому одного
+        изменения self.volume мало: перезапускаем поток с текущей позиции.
+        """
+        self.volume = max(0, min(100, int(vol)))
+        if not self.playing or conn is None:
+            return
+        track = (
+            self.playlist[self.index]
+            if self.playlist and 0 <= self.index < len(self.playlist)
+            else self.paused_track
+        )
+        if not track:
+            return
+        await self._start_track(
+            conn,
+            track,
+            reply_prefix="Громкость",
+            start_sec=self.position_sec,
+            wait_tts=False,
+        )
 
     async def resume_if_paused(self, conn, wait_tts: bool = True) -> Optional[str]:
         if self.playing:
@@ -612,6 +809,12 @@ class MusicSkill:
         if re.search(r"волн[ауые]", t):
             return None
 
+        # Фразы новостей («читай дальше», «ещё новости», «сводка») — не наши:
+        # иначе «дальше» ниже перехватывалось как «следующий трек» и NewsSkill
+        # (он в роутинге после музыки) не получал продолжение выпуска.
+        if re.search(r"новост|сводк|дайджест", t):
+            return None
+
         if any(
             w in t
             for w in (
@@ -648,16 +851,18 @@ class MusicSkill:
         else:
             q = None
 
-        if not q and any(
-            w in t
-            for w in (
-                "следующий трек",
-                "следующая песня",
-                "следующую песню",
-                "дальше",
-                "некст",
-                "следующий",
-            )
+        next_explicit = (
+            "следующий трек",
+            "следующая песня",
+            "следующую песню",
+            "некст",
+        )
+        # «дальше»/«следующий» — слишком общие слова: считаем командой
+        # переключения только когда музыка реально играет.
+        next_loose = ("дальше", "следующий")
+        if not q and (
+            any(w in t for w in next_explicit)
+            or (self.playing and any(w in t for w in next_loose))
         ):
             if self.playlist:
                 self.index = (self.index + 1) % len(self.playlist)
@@ -706,6 +911,18 @@ class MusicSkill:
 
         if not q:
             q = self._extract_query(t)
+
+        if not q and re.search(r"(любим|из моих)", t):
+            resolved = await self._resolve_from_likes()
+            if resolved:
+                title, url = resolved
+                track = {"title": title, "url": url}
+                self.playlist.append(track)
+                self.index = len(self.playlist) - 1
+                return await self._start_track(
+                    conn, track, reply_prefix="Из любимых", start_sec=0.0, wait_tts=True
+                )
+            return "Не удалось найти любимые треки."
 
         if not q and any(
             w in t

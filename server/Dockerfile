@@ -42,6 +42,7 @@ COPY custom_src_v099/core/fast_skills_bridge.py /opt/xiaozhi-esp32-server/core/f
 # receiveAudioHandle — merged-файл (upstream 0.9.9 + guard таймаута при игре скиллов
 # + _ensure_tts с DefaultTTS fallback): заменяет патчи receive/null-check/fallback
 COPY custom_src_v099/core/handle/receiveAudioHandle.py /opt/xiaozhi-esp32-server/core/handle/receiveAudioHandle.py
+COPY custom_src_v099/core/handle/textHandler/listenMessageHandler.py /opt/xiaozhi-esp32-server/core/handle/textHandler/listenMessageHandler.py
 COPY custom_src_v099/patch_connection.py /tmp/patch_connection.py
 COPY custom_src_v099/patch_ota_timezone.py /tmp/patch_ota_timezone.py
 COPY custom_src_v099/patch_send_audio.py /tmp/patch_send_audio.py

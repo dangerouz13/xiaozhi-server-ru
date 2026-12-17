@@ -6,6 +6,7 @@ from config.logger import setup_logging
 from core.handle.sendAudioHandle import send_tts_message
 from core.providers.tts.dto.dto import ContentType, SentenceType, TTSMessageDTO
 from core.utils.dialogue import Message
+from core.skills._common import conn_alive
 
 TAG = __name__
 logger = setup_logging()
@@ -133,16 +134,8 @@ class StorySkill:
         return chars[:120]
 
     def _conn_alive(self, conn) -> bool:
-        """WS-close не ставит client_abort (его пишет только abortHandle по
-        сообщению abort), поэтому воркер на умершем conn ждал drain до капа
-        и держал playing=True, блокируя старт сказок в новой сессии."""
-        ws = getattr(conn, "websocket", None)
-        if ws is None:
-            return True
-        try:
-            return bool(getattr(ws, "open", True))
-        except Exception:
-            return False
+        """Живо ли WS-соединение (см. core.skills._common.conn_alive)."""
+        return conn_alive(conn)
 
     async def _wait_for_tts_done(self, conn, max_wait: float = 10.0):
         if conn is None or not getattr(conn, "tts", None):
