@@ -10,6 +10,7 @@ from core.handle.abortHandle import handleAbortMessage
 from core.handle.intentHandler import handle_user_intent
 from core.utils.output_counter import check_device_output_limit
 from core.handle.sendAudioHandle import send_stt_message, SentenceType
+from core.fast_skills_bridge import any_music_skill_playing
 
 TAG = __name__
 
@@ -111,8 +112,14 @@ async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):
         return
     # 只有在已经初始化过时间戳的情况下才进行超时检查
     if conn.last_activity_time > 0.0:
-        if getattr(conn, "music_skill_playing", False):
+        if any_music_skill_playing():
+            if not getattr(conn, "_no_voice_suppressed_logged", False):
+                conn.logger.bind(tag=TAG).info(
+                    "no_voice_close_connect suppressed: music skill is playing"
+                )
+                conn._no_voice_suppressed_logged = True
             return
+        conn._no_voice_suppressed_logged = False
         no_voice_time = time.time() * 1000 - conn.last_activity_time
         close_connection_no_voice_time = int(
             conn.config.get("close_connection_no_voice_time", 120)

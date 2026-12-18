@@ -296,7 +296,13 @@ class StorySkill:
                 conn.client_abort = False
             conn.music_skill_playing = True
 
-            next_text = await self._generate(conn)
+            next_text = None
+            for _attempt in range(2):
+                next_text = await self._generate(conn)
+                if next_text:
+                    break
+                if self._stop_event and self._stop_event.is_set():
+                    break
             while self.playing and next_text:
                 if self._stop_event and self._stop_event.is_set():
                     stopped_by_user = True

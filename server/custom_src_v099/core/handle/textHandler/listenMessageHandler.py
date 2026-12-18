@@ -15,7 +15,7 @@ from core.handle.textMessageHandler import TextMessageHandler
 from core.handle.textMessageType import TextMessageType
 from core.utils.util import remove_punctuation_and_length
 from core.providers.tts.dto.dto import ContentType, TTSMessageDTO, SentenceType
-from core.fast_skills_bridge import try_handle_fast_skill_sync
+from core.fast_skills_bridge import try_handle_fast_skill, any_music_skill_playing
 
 
 TAG = __name__
@@ -36,7 +36,13 @@ class ListenTextMessageHandler(TextMessageHandler):
             )
         if msg_json["state"] == "start":
             # Auto listen start from TTS completion must not interrupt music.
-            if getattr(conn, "music_skill_playing", False) and conn.client_listen_mode != "manual":
+            # Глобальная проверка синглтонов скиллов: per-conn флаг не покрывает
+            # новую WS-сессию (кнопка), где playing=True на синглтоне, но
+            # music_skill_playing=False на свежем коннекте.
+            if any_music_skill_playing() and conn.client_listen_mode != "manual":
+                conn.logger.bind(tag=TAG).info(
+                    "listen start suppressed: music skill is playing"
+                )
                 return
             # 设备从播放模式切回录音模式,清除所有音频状态和缓冲区
             conn.discard_queued_audio()
@@ -70,7 +76,9 @@ class ListenTextMessageHandler(TextMessageHandler):
                 # чтобы кнопки Стоп/Лайк/Дальше/Не нравится работали без убийства потока.
                 if msg_json.get("state") == "detect" and msg_json.get("text"):
                     try:
-                        if try_handle_fast_skill_sync(conn, msg_json["text"]):
+                        # handle() выполняется на event loop — ждём async
+                        # вариант; sync-обёртка здесь блокировала бы loop.
+                        if await try_handle_fast_skill(conn, msg_json["text"]):
                             return
                     except Exception as _e:
                         import logging

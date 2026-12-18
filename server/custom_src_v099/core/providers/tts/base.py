@@ -3,6 +3,7 @@ import re
 import math
 import uuid
 import queue
+import time
 import asyncio
 import threading
 import traceback
@@ -149,6 +150,12 @@ class TTSProviderBase(ABC):
         self.opus_encoder = self._new_encoder()
         return self.opus_encoder
 
+    def _retry_backoff(self, max_repeat_time):
+        # Экспоненциальный backoff между попытками TTS (1+2+4+8 с):
+        # покрыть холодный старт tera-tts (загрузка Silero-модели ~30-60 с)
+        if max_repeat_time > 0:
+            time.sleep(min(2 ** (4 - max_repeat_time), 8))
+
     def to_tts_stream(self, text, opus_handler: Callable[[bytes], None] = None) -> None:
         self.ensure_encoder()
         # 保留原始文本用于显示/上报
@@ -182,11 +189,13 @@ class TTSProviderBase(ABC):
                         break
                     else:
                         max_repeat_time -= 1
+                        self._retry_backoff(max_repeat_time)
                 except Exception as e:
                     logger.bind(tag=TAG).warning(
                         f"语音生成失败{5 - max_repeat_time + 1}次: {original_text}，错误: {e}"
                     )
                     max_repeat_time -= 1
+                    self._retry_backoff(max_repeat_time)
             if max_repeat_time > 0:
                 logger.bind(tag=TAG).info(
                     f"语音生成成功: {original_text}，重试{5 - max_repeat_time}次"
@@ -210,6 +219,7 @@ class TTSProviderBase(ABC):
                         if os.path.exists(tmp_file):
                             os.remove(tmp_file)
                         max_repeat_time -= 1
+                        self._retry_backoff(max_repeat_time)
 
                 if max_repeat_time > 0:
                     logger.bind(tag=TAG).info(
@@ -251,11 +261,13 @@ class TTSProviderBase(ABC):
                         return audio_datas
                     else:
                         max_repeat_time -= 1
+                        self._retry_backoff(max_repeat_time)
                 except Exception as e:
                     logger.bind(tag=TAG).warning(
                         f"语音生成失败{5 - max_repeat_time + 1}次: {original_text}，错误: {e}"
                     )
                     max_repeat_time -= 1
+                    self._retry_backoff(max_repeat_time)
             if max_repeat_time > 0:
                 logger.bind(tag=TAG).info(
                     f"语音生成成功: {original_text}，重试{5 - max_repeat_time}次"
@@ -279,6 +291,7 @@ class TTSProviderBase(ABC):
                         if os.path.exists(tmp_file):
                             os.remove(tmp_file)
                         max_repeat_time -= 1
+                        self._retry_backoff(max_repeat_time)
 
                 if max_repeat_time > 0:
                     logger.bind(tag=TAG).info(

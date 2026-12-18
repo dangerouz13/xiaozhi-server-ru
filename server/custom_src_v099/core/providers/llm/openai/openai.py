@@ -267,9 +267,34 @@ class CascadeLLMProvider:
             raise RuntimeError(f"Клиент для провайдера {provider} не настроен")
 
         kwargs = self._build_kwargs(provider, model_name, messages)
-        resp = await asyncio.wait_for(
-            client.chat.completions.create(**kwargs), timeout=timeout
+        use_no_thinking = (
+            provider == "gemini"
+            and self.disable_thinking
+            and model_name.startswith("gemini-3")
         )
+        if use_no_thinking:
+            # Gemini 3 (OpenAI-compat) расходует max_tokens на скрытые
+            # reasoning-токены: при max_tokens=512 ответ обрывается на паре
+            # фраз (сказка/ответ «слишком короткая»). Отключаем thinking.
+            kwargs["extra_body"] = {
+                "extra_body": {
+                    "google": {"thinking_config": {"thinking_budget": 0}}
+                }
+            }
+        try:
+            resp = await asyncio.wait_for(
+                client.chat.completions.create(**kwargs), timeout=timeout
+            )
+        except Exception as exc:
+            # Модели без поддержки thinking_budget отвечают 400 — повторяем
+            # без extra_body, чтобы cascade не терял провайдера.
+            if use_no_thinking and getattr(exc, "status_code", None) == 400:
+                kwargs.pop("extra_body", None)
+                resp = await asyncio.wait_for(
+                    client.chat.completions.create(**kwargs), timeout=timeout
+                )
+            else:
+                raise
         return (resp.choices[0].message.content or "").strip()
 
     async def handle_voice_control(self, user_text: str) -> Optional[str]:
@@ -523,16 +548,38 @@ class CascadeLLMProvider:
                 client = self._client_for(provider)
                 if client is None:
                     continue
+                kwargs = {
+                    "model": model_name,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                }
+                use_no_thinking = (
+                    provider == "gemini"
+                    and self.disable_thinking
+                    and model_name.startswith("gemini-3")
+                )
+                if use_no_thinking:
+                    kwargs["extra_body"] = {
+                        "extra_body": {
+                            "google": {"thinking_config": {"thinking_budget": 0}}
+                        }
+                    }
                 try:
-                    resp = await asyncio.wait_for(
-                        client.chat.completions.create(
-                            model=model_name,
-                            messages=messages,
-                            max_tokens=max_tokens,
-                            temperature=temperature,
-                        ),
-                        timeout=25.0,
-                    )
+                    try:
+                        resp = await asyncio.wait_for(
+                            client.chat.completions.create(**kwargs),
+                            timeout=25.0,
+                        )
+                    except Exception as exc:
+                        if use_no_thinking and getattr(exc, "status_code", None) == 400:
+                            kwargs.pop("extra_body", None)
+                            resp = await asyncio.wait_for(
+                                client.chat.completions.create(**kwargs),
+                                timeout=25.0,
+                            )
+                        else:
+                            raise
                     text = (resp.choices[0].message.content or "").strip()
                     if text:
                         return text

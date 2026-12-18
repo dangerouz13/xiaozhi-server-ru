@@ -1884,6 +1884,22 @@ class ConnectionHandler:
                 if last_activity_time > 0.0:
                     current_time = time.time() * 1000
                     if current_time - last_activity_time > self.timeout_seconds * 1000:
+                        # 无麦克风按钮传输：设备发送检测 (detect) 后不再发送任何内容，
+                        # last_activity_time 不会更新，但技能可能会流式传输音频数分钟
+                        # （音乐、故事）。只要有任何技能在播放，就不要断开连接；
+                        # 一旦停止，将恢复正常的超时逻辑。
+                        try:
+                            from core.fast_skills_bridge import any_music_skill_playing
+                            if any_music_skill_playing():
+                                if not getattr(self, "_timeout_suppressed_logged", False):
+                                    self.logger.bind(tag=TAG).info(
+                                        "连接超时被抑制: music skill is playing"
+                                    )
+                                    self._timeout_suppressed_logged = True
+                                await asyncio.sleep(10)
+                                continue
+                        except Exception:
+                            pass
                         if not self.stop_event.is_set():
                             self.logger.bind(tag=TAG).info("连接超时，准备关闭")
                             # 设置停止事件，防止重复处理

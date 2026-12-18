@@ -140,6 +140,33 @@ async def route_fast_skills(text: str, conn=None) -> Optional[str]:
     if target_vol is not None:
         return await _apply_volume(target_vol, conn=conn)
 
+    # Универсальная команда «Стоп»/«Пауза» (кнопка устройства или голос):
+    # гасит любой играющий музыкальный скилл, даже если фраза без названия
+    # («стоп» вместо «стоп волна»/«стоп музыка»).
+    t_stop = re.sub(r"\s+", " ", (text or "").lower().strip())
+    if any_music_skill_playing() and re.search(
+        r"\b(стоп|пауза|паузу|останови|остановись|выключи|прекрати|хватит|замолчи)\b",
+        t_stop,
+    ):
+        stopped = False
+        for skill in (radio_skill, wave_skill, music_skill, story_skill):
+            if not getattr(skill, "playing", False):
+                continue
+            try:
+                await skill.stop_stream()
+                stopped = True
+            except Exception as exc:
+                logger.bind(tag=TAG).warning(
+                    f"stop {skill.__class__.__name__} failed: {repr(exc)}"
+                )
+        # Сбрасываем флаг воспроизведения до ответа, чтобы device снова
+        # слушал обычные команды (listen start больше не подавляется).
+        if conn is not None:
+            conn.music_skill_playing = False
+            conn.music_tts_pending = False
+        if stopped:
+            return "Останавливаю."
+
     # wave_skill goes before music_skill: its generic query extraction
     # ("включи X") would otherwise claim "включи мою волну" as a track name.
     # story_skill also goes first: "расскажи историю про X" must not fall to
@@ -184,6 +211,47 @@ async def route_fast_skills(text: str, conn=None) -> Optional[str]:
     return None
 
 
+def any_music_skill_playing() -> bool:
+    """Глобальная проверка: любой музыкальный скилл (синглтон) играет.
+
+    Per-conn флаг music_skill_playing не покрывает случай, когда устройство
+    открывает новую WS-сессию (кнопка) — на новом коннекте флаг False, а
+    синглтон всё ещё playing=True. Guard в listenMessageHandler использует
+    эту функцию вместо per-conn флага.
+    """
+    return any(
+        getattr(s, "playing", False)
+        for s in (music_skill, radio_skill, wave_skill, story_skill)
+    )
+
+
+async def try_handle_fast_skill(conn, query: str) -> bool:
+    """Быстрые скиллы для вызова НЕПОСРЕДСТВЕННО из event loop (listen/detect).
+
+    Из loop нельзя звать try_handle_fast_skill_sync: future.result() блокирует
+    сам loop, и поставленная на него же корутина не получает управления —
+    детерминированный таймаут на каждое сообщение (deadlock).
+    """
+    if not query or not isinstance(query, str) or not query.strip():
+        return False
+    try:
+        # wait_for сам отменяет корутину по таймауту.
+        reply = await asyncio.wait_for(
+            route_fast_skills(query, conn=conn), timeout=15.0
+        )
+    except asyncio.TimeoutError:
+        logger.bind(tag=TAG).warning("route_fast_skills timeout 15s — задача отменена")
+        return False
+    except Exception as exc:
+        logger.bind(tag=TAG).warning(f"route_fast_skills failed: {repr(exc)}")
+        return False
+
+    if not reply:
+        return False
+    _deliver_reply(conn, query, reply)
+    return True
+
+
 def try_handle_fast_skill_sync(conn, query: str) -> bool:
     """Вызывает быстрые скиллы из потока ConnectionHandler.chat и отправляет ответ в TTS."""
     if not query or not isinstance(query, str) or not query.strip():
@@ -193,26 +261,26 @@ def try_handle_fast_skill_sync(conn, query: str) -> bool:
 
     try:
         future = asyncio.run_coroutine_threadsafe(
-            route_fast_skills(query, conn=conn), conn.loop
+            try_handle_fast_skill(conn, query), conn.loop
         )
     except Exception as exc:
         logger.bind(tag=TAG).warning(f"route_fast_skills submit failed: {repr(exc)}")
         return False
     try:
-        reply = future.result(timeout=15.0)
+        # Внешний таймаут больше внутреннего 15s, чтобы wait_for внутри
+        # успел отменить корутину раньше, чем мы бросим future.cancel().
+        return bool(future.result(timeout=17.0))
     except concurrent.futures.TimeoutError:
-        # Отменяем корутину: иначе она продолжит работу в conn.loop уже после
-        # того, как запрос ушёл в LLM, и может запустить второй ответ/стрим.
         future.cancel()
-        logger.bind(tag=TAG).warning("route_fast_skills timeout 15s — задача отменена")
+        logger.bind(tag=TAG).warning("try_handle_fast_skill_sync timeout 17s — задача отменена")
         return False
     except Exception as exc:
         logger.bind(tag=TAG).warning(f"route_fast_skills failed: {repr(exc)}")
         return False
 
-    if not reply:
-        return False
 
+def _deliver_reply(conn, query: str, reply: str) -> None:
+    """Реплика скилла в историю диалога и в TTS-очередь (без LLM)."""
     if _is_farewell(reply):
         conn.close_after_chat = True
 
@@ -246,4 +314,3 @@ def try_handle_fast_skill_sync(conn, query: str) -> bool:
             content_type=ContentType.ACTION,
         )
     )
-    return True
