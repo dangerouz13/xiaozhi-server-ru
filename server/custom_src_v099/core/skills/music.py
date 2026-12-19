@@ -12,9 +12,19 @@ from core.handle.sendAudioHandle import (
     send_tts_message,
 )
 from core.skills._common import RateLimitCooldown, conn_alive, is_rate_limit_error
+from core.skills import music_catalog
 
 TAG = __name__
 logger = setup_logging()
+
+# Стоп-слова при поиске следующего трека по общему слову названия.
+_SHARED_STOPWORDS = {
+    "песня", "песни", "песню", "трек", "трека", "треки", "музыка", "музыку",
+    "ремикс", "remix", "версия", "version", "feat", "official", "video",
+    "audio", "live", "radio", "edit", "extended", "original", "prod", "dj",
+    "микс", "mix", "кавер", "cover", "минус", "плюс", "караоке", "концерт",
+    "soundtrack", "music", "song",
+}
 
 # Pacing is owned by AudioRateController (exact 60ms cadence per packet).
 # A per-frame sleep(0.06) in the producer plus read/encode/send overhead ran
@@ -55,6 +65,12 @@ class MusicSkill:
         self._rate_guard = RateLimitCooldown()
         self._resolve_cache: Dict[str, Tuple[str, str]] = {}
         self._current_track_id: Optional[str] = None
+        # Автопереход и меню: очередь выбранного раздела, позиция в ней и
+        # множество уже игравших треков (id + нормализованные названия).
+        self._menu_queue: List[Dict[str, str]] = []
+        self._menu_pos: int = -1
+        self._played_ids: set = set()
+        self._played_titles: set = set()
         # Поколение потока: старый воркер после рестарта (смена громкости,
         # ручной запуск) не должен сбрасывать состояние нового.
         self._stream_gen: int = 0
@@ -88,7 +104,15 @@ class MusicSkill:
             return None
         if self._ym_client is None:
             try:
-                client = YandexClientAsync(self._ym_token)
+                # on_schema_mismatch: API Яндекса отдаёт Genre без images —
+                # библиотека 3.2.3 пишет WARNING на каждый genres(); это
+                # безвредное расхождение модели, глушим его.
+                try:
+                    client = YandexClientAsync(
+                        self._ym_token, on_schema_mismatch=lambda _m: None
+                    )
+                except TypeError:
+                    client = YandexClientAsync(self._ym_token)
                 await client.init()
                 self._ym_client = client
             except Exception as exc:
@@ -194,6 +218,7 @@ class MusicSkill:
                         if url.startswith("http") and (
                             not norm_excl or (title or search_q).lower() != norm_excl
                         ):
+                            self._current_track_id = None
                             logger.bind(tag=TAG).info(
                                 f"MusicSkill [yt-dlp] '{search_q}' -> '{title}'"
                             )
@@ -263,6 +288,210 @@ class MusicSkill:
                 self._rate_guard.mark()
             logger.bind(tag=TAG).warning(f"MusicSkill track url error: {msg}")
         return None
+
+    # --- Состояние автоперехода / меню --------------------------------------
+
+    def _make_track(self, title: str, url: str) -> Dict[str, str]:
+        track: Dict[str, str] = {"title": title, "url": url}
+        tid = str(self._current_track_id or "").strip()
+        if tid:
+            track["id"] = tid
+        return track
+
+    def _mark_played(self, track: Dict[str, str]) -> None:
+        tid = str(track.get("id") or "").strip()
+        if tid:
+            self._played_ids.add(tid)
+        title = re.sub(r"\s+", " ", str(track.get("title") or "").lower().strip())
+        if title:
+            self._played_titles.add(title)
+        # Не даём множествам расти бесконечно за долгоживущий процесс.
+        if len(self._played_ids) > 512:
+            self._played_ids = set(list(self._played_ids)[-256:])
+        if len(self._played_titles) > 512:
+            self._played_titles = set(list(self._played_titles)[-256:])
+
+    def _reset_autoplay(self) -> None:
+        self._menu_queue = []
+        self._menu_pos = -1
+        self._played_ids = set()
+        self._played_titles = set()
+
+    async def _resolve_by_id(self, track_id: str) -> Optional[Tuple[str, str]]:
+        tid = str(track_id or "").strip()
+        if not tid:
+            return None
+        client = await self._get_ym_client()
+        if client is None:
+            return None
+        try:
+            tracks = await client.tracks([tid])
+            track = tracks[0] if tracks else None
+            if track is None:
+                return None
+            title = self._track_title(track)
+            url = await self._track_url(track)
+            if not url:
+                return None
+            self._current_track_id = str(getattr(track, "id", "") or tid)
+            logger.bind(tag=TAG).info(f"MusicSkill [id:{tid}] -> '{title}'")
+            return title, url
+        except Exception as exc:
+            msg = repr(exc)
+            if is_rate_limit_error(exc):
+                self._rate_guard.mark()
+            logger.bind(tag=TAG).warning(f"MusicSkill resolve by id error: {msg}")
+        return None
+
+    def _name_tokens(self, title: str) -> List[str]:
+        """Токены названия (часть после « - »), без стоп-слов и коротких."""
+        text = str(title or "")
+        part = text.split(" - ", 1)[1] if " - " in text else text
+        tokens = re.findall(r"[0-9a-zA-Zа-яёА-ЯЁ]+", part.lower())
+        seen = []
+        for tok in tokens:
+            if len(tok) < 4 or tok in _SHARED_STOPWORDS or tok in seen:
+                continue
+            seen.append(tok)
+        # Более длинные слова информативнее для поиска.
+        seen.sort(key=len, reverse=True)
+        return seen
+
+    @staticmethod
+    def _tokens_match(a: str, b: str) -> bool:
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        k = min(len(a), len(b))
+        need = 4 if k >= 5 else 3
+        if k < need:
+            return False
+        return a[:need] == b[:need]
+
+    async def _resolve_by_shared_word(self, current_title: str) -> Optional[Tuple[str, str]]:
+        """Следующий трек с общим словом в названии (без similar/tracks_similar)."""
+        tokens = self._name_tokens(current_title)
+        if not tokens or self._rate_guard.limited:
+            return None
+        client = await self._get_ym_client()
+        if client is None:
+            return None
+        current_id = str(self._current_track_id or "").strip()
+        current_title_norm = re.sub(r"\s+", " ", str(current_title or "").lower().strip())
+        for token in tokens[:3]:
+            try:
+                search_res = await client.search(token, type_="track")
+                results = (
+                    search_res.tracks.results
+                    if search_res and search_res.tracks and search_res.tracks.results
+                    else []
+                )
+            except Exception as exc:
+                msg = repr(exc)
+                if is_rate_limit_error(exc):
+                    self._rate_guard.mark()
+                logger.bind(tag=TAG).warning(
+                    f"MusicSkill shared-word search '{token}' error: {msg}"
+                )
+                return None
+            for cand in results[:15]:
+                cid = str(getattr(cand, "id", "") or "").strip()
+                if not cid or cid == current_id or cid in self._played_ids:
+                    continue
+                ctitle = self._track_title(cand)
+                if not ctitle or ctitle == "трек":
+                    continue
+                ctitle_norm = re.sub(r"\s+", " ", ctitle.lower().strip())
+                if ctitle_norm == current_title_norm or ctitle_norm in self._played_titles:
+                    continue
+                if not any(
+                    self._tokens_match(token, ctok)
+                    for ctok in self._name_tokens(ctitle)
+                ):
+                    continue
+                url = await self._track_url(cand)
+                if not url:
+                    continue
+                self._current_track_id = cid
+                logger.bind(tag=TAG).info(
+                    f"MusicSkill [shared-word:{token}] -> '{ctitle}'"
+                )
+                return ctitle, url
+        return None
+
+    async def _resolve_next_from_menu(self) -> Optional[Tuple[str, str]]:
+        """Следующий непроигранный трек из очереди выбранного раздела меню."""
+        if not self._menu_queue:
+            return None
+        start = self._menu_pos + 1 if self._menu_pos >= 0 else 0
+        for idx in range(start, len(self._menu_queue)):
+            item = self._menu_queue[idx]
+            tid = str(item.get("id") or "").strip()
+            if not tid or tid in self._played_ids:
+                self._menu_pos = idx
+                continue
+            self._menu_pos = idx
+            resolved = await self._resolve_by_id(tid)
+            if resolved:
+                return resolved
+        return None
+
+    async def _play_from_likes(
+        self, conn, reply_prefix: str = "Из любимых"
+    ) -> Optional[str]:
+        resolved = await self._resolve_from_likes()
+        if not resolved:
+            return None
+        title, url = resolved
+        track = self._make_track(title, url)
+        self._reset_autoplay()
+        self.playlist.append(track)
+        self.index = len(self.playlist) - 1
+        return await self._start_track(
+            conn, track, reply_prefix=reply_prefix, start_sec=0.0, wait_tts=True
+        )
+
+    async def _handle_service_command(self, text: str, conn=None) -> Optional[str]:
+        """Служебная команда меню: __xz_music__:play:<section>|<track_id>."""
+        rest = text[len(music_catalog.SERVICE_PREFIX):].strip()
+        if not rest.startswith("play:"):
+            return None
+        payload = rest[len("play:"):].strip()
+        section, sep, track_id = payload.partition("|")
+        section = section.strip().lower()
+        track_id = track_id.strip()
+        if (
+            not sep
+            or not music_catalog.is_valid_section(section)
+            or section in ("genres", "genre")
+            or not re.match(r"^[0-9A-Za-z_-]{1,64}$", track_id)
+        ):
+            return None
+        self._reset_autoplay()
+        try:
+            items = await music_catalog.get_section_items(section)
+        except Exception:
+            items = []
+        queue = [
+            it for it in items
+            if isinstance(it, dict) and it.get("id") and it.get("title")
+        ]
+        self._menu_queue = queue
+        for idx, it in enumerate(queue):
+            if str(it.get("id")) == track_id:
+                self._menu_pos = idx
+                break
+        resolved = await self._resolve_by_id(track_id)
+        if not resolved:
+            return "Не удалось включить выбранный трек."
+        title, url = resolved
+        track = self._make_track(title, url)
+        self.playlist.append(track)
+        self.index = len(self.playlist) - 1
+        return await self._start_track(
+            conn, track, reply_prefix="Включаю трек", start_sec=0.0, wait_tts=True
+        )
 
     async def _resolve_from_likes(self, exclude_title: Optional[str] = None) -> Optional[Tuple[str, str]]:
         """Pick a random track from the user's 'likes' list.
@@ -429,32 +658,22 @@ class MusicSkill:
         # Track eof: continue with the next track without ever letting the
         # device see a TTS stop (stop would drop it into Listening mid-music).
         # Silence is pumped while the next track is being resolved.
-        # Priority: similar-to-current > search-by-last-query > likes.
+        # Priority: очередь раздела меню > общее слово названия > стоп.
         handed_off = False
         gen = self._stream_gen
         try:
             if getattr(conn, "client_abort", False):
                 return
+            self._mark_played(current_track)
             current_title = current_track.get("title", "")
-            # 1) Similar to the track that just finished (most relevant)
             resolved = await self._silence_while(
                 conn,
-                self._resolve_similar(exclude_title=current_title),
+                self._resolve_next_from_menu(),
             )
-            # 2) Search by original query (fallback)
-            if not resolved and not getattr(conn, "client_abort", False):
-                base = self.last_query or "популярная музыка"
-                resolved = await self._silence_while(
-                    conn,
-                    self._resolve_track(
-                        base, bypass_cache=True, exclude_title=current_title
-                    ),
-                )
-            # 3) Random from user's likes (last resort)
             if not resolved and not getattr(conn, "client_abort", False):
                 resolved = await self._silence_while(
                     conn,
-                    self._resolve_from_likes(exclude_title=current_title),
+                    self._resolve_by_shared_word(current_title),
                 )
             if (
                 resolved
@@ -462,7 +681,7 @@ class MusicSkill:
                 and gen == self._stream_gen
             ):
                 title, url = resolved
-                track = {"title": title, "url": url}
+                track = self._make_track(title, url)
                 self.playlist.append(track)
                 self.index = len(self.playlist) - 1
                 self.playing = True
@@ -719,6 +938,7 @@ class MusicSkill:
             pass
         self.playing = True
         self.paused_track = None
+        self._mark_played(track)
         self.position_sec = max(0.0, start_sec)
         if conn is not None and getattr(conn, "loop", None) and not conn.loop.is_closed():
             self._stream_task = conn.loop.create_task(
@@ -773,26 +993,57 @@ class MusicSkill:
     def _clean_query(self, raw: str) -> Optional[str]:
         q = raw.strip(" ?!.,")
         q = re.sub(
-            r"^(?:какую-нибудь|какую нибудь|любую|хорошую|интересную|красивую|новую|другую)\s+",
+            r"^(?:какую-нибудь|какую нибудь|какое-нибудь|что-нибудь|любую|хорошую|интересную|красивую|новую|другую|мне)\s+",
             "",
             q,
+            flags=re.I,
         )
+        # «в интернете / в сети / на ютубе / в яндексе» — убираем в любой позиции.
         q = re.sub(
-            r"\s+(?:на\s+ютуб(?:\s+музыке)?|в\s+ютуб(?:\s+музыке)?|в\s+яндекс(?:\s+музыке)?|на\s+яндекс(?:\s+музыке)?|в\s+интернете|из\s+интернета)$",
-            "",
+            r"\s*(?:на\s+ютуб(?:е|а)?(?:\s+музыке)?|в\s+ютуб(?:е|а)?(?:\s+музыке)?"
+            r"|в\s+яндекс(?:е|а)?(?:\s+музыке)?|на\s+яндекс(?:е|а)?(?:\s+музыке)?"
+            r"|в\s+интернете|из\s+интернета|в\s+сети|из\s+сети)\s*",
+            " ",
             q,
+            flags=re.I,
         )
-        q = q.strip(" ?!.,")
-        if not q or q in ("музыку", "музыка", "песню", "песня", "трек", "интересную музыку"):
+        q = re.sub(r"\s+", " ", q).strip(" ?!.,")
+        if not q:
+            return None
+        low = q.lower()
+        generic = {
+            "музыку", "музыка", "песню", "песня", "трек", "треки", "песни",
+            "интересную музыку", "любимую музыку", "любимую песню",
+            "любимый трек", "мою любимую музыку", "мою любимую песню",
+            "мою музыку", "мои любимые", "мою любимую", "мои любимые треки",
+            "любимые треки", "любимые песни", "любимые", "любимую",
+            "какую-нибудь", "какую нибудь", "что-нибудь", "из любимых",
+            "из моих", "из моих любимых", "мне",
+        }
+        if low in generic:
+            return None
+        if re.fullmatch(
+            r"(?:мою\s+|мои\s+)?любим(?:ую|ый|ые|ых)?"
+            r"(?:\s+(?:музыку|песню|трек|треки|песни))?",
+            low,
+        ):
+            return None
+        if re.fullmatch(
+            r"(?:какую(?:-|\s)?нибудь|любую|что(?:-|\s)?нибудь)"
+            r"\s+(?:музыку|песню|трек)",
+            low,
+        ):
             return None
         return q
 
     def _extract_query(self, text: str) -> Optional[str]:
         patterns = [
-            r"(?:включи|поставь|запусти|найди)\s+(?:.{0,40}?\s+)?(?:песню|песня|трек|музыку|музыка)\s+(.+)",
-            r"(?:включи|поставь|запусти|найди)\s+(.+?)(?:\s+(?:музыку|музыка|песню|песня|трек))?$",
-            r"^давай\s+(.+)$",
-            r"^(?:песня|песня|трек|музыка|музыку)\s+(.+)$",
+            r"(?:включи|поставь|запусти|вруби)\s+(?:мне\s+|пожалуйста\s+)?"
+            r"(?:какую(?:-|\s)?нибудь\s+|какое(?:-|\s)?нибудь\s+|что(?:-|\s)?нибудь\s+"
+            r"|новую\s+|другую\s+)?(?:песню|песня|трек|музыку|музыка)\s+(.+)",
+            r"(?:включи|поставь|запусти|вруби)\s+(?:мне\s+|пожалуйста\s+)?"
+            r"(.+?)\s+(?:музыку|музыка|песню|песня|трек)",
+            r"^(?:песня|песню|трек|музыка|музыку)\s+(.+)",
         ]
         for pat in patterns:
             m = re.search(pat, text)
@@ -802,8 +1053,42 @@ class MusicSkill:
                     return cleaned
         return None
 
+    def _is_bare_music_intent(self, text: str) -> bool:
+        t = re.sub(r"[,!?.]+", " ", text.lower())
+        t = re.sub(r"\s+", " ", t).strip()
+        m = re.match(
+            r"^(?:давай\s+|ну\s+)?(?:включи|поставь|запусти|вруби|включай|запускай)\b"
+            r"(?:\s+(?:мне|пожалуйста|же)\b)*(.*)$",
+            t,
+        )
+        if not m:
+            return False
+        rest = m.group(1).strip()
+        rest = re.sub(
+            r"\b(?:какую(?:-|\s)?нибудь|какое(?:-|\s)?нибудь|какой(?:-|\s)?нибудь"
+            r"|что(?:-|\s)?нибудь|любую|интересную|хорошую|новую|мою|мои|моих"
+            r"|любимую|любимые|любимый|из)\b",
+            " ",
+            rest,
+        )
+        rest = re.sub(r"\s+", " ", rest).strip(" ?!.,")
+        return rest in (
+            "музыку", "музыка", "песню", "песня", "трек", "треки", "песни", "мелодию",
+        )
+
     async def handle(self, text: str, conn=None) -> Optional[str]:
-        t = re.sub(r"\s+", " ", text.lower().strip())
+        raw = str(text or "").strip()
+        # Служебная команда меню «Музыка»: запуск выбранного трека по id.
+        if raw.startswith(music_catalog.SERVICE_PREFIX):
+            return await self._handle_service_command(raw, conn)
+
+        t = re.sub(r"\s+", " ", raw.lower())
+
+        # Поиск в интернете/на устройстве («найди …», «поищи …») — не наш интент.
+        if re.search(r"\b(?:найди|поищи)\b", t):
+            return None
+        # Нормализуем «в сети» → «в интернете» (чистится в _clean_query).
+        t = re.sub(r"\bв\s+сети\b", "в интернете", t)
 
         # "волна" phrases belong to WaveSkill, not to generic track search.
         if re.search(r"волн[ауые]", t):
@@ -864,6 +1149,21 @@ class MusicSkill:
             any(w in t for w in next_explicit)
             or (self.playing and any(w in t for w in next_loose))
         ):
+            if self._menu_queue:
+                resolved = await self._resolve_next_from_menu()
+                if resolved:
+                    title, url = resolved
+                    track = self._make_track(title, url)
+                    self.playlist.append(track)
+                    self.index = len(self.playlist) - 1
+                    return await self._start_track(
+                        conn,
+                        track,
+                        reply_prefix="Следующий трек",
+                        start_sec=0.0,
+                        wait_tts=True,
+                    )
+                return "Треки в выбранном разделе закончились."
             if self.playlist:
                 self.index = (self.index + 1) % len(self.playlist)
                 return await self._start_track(
@@ -884,7 +1184,7 @@ class MusicSkill:
             )
             if resolved:
                 title, url = resolved
-                track = {"title": title, "url": url}
+                track = self._make_track(title, url)
                 self.playlist.append(track)
                 self.index = len(self.playlist) - 1
                 return await self._start_track(
@@ -913,26 +1213,12 @@ class MusicSkill:
             q = self._extract_query(t)
 
         if not q and re.search(r"(любим|из моих)", t):
-            resolved = await self._resolve_from_likes()
-            if resolved:
-                title, url = resolved
-                track = {"title": title, "url": url}
-                self.playlist.append(track)
-                self.index = len(self.playlist) - 1
-                return await self._start_track(
-                    conn, track, reply_prefix="Из любимых", start_sec=0.0, wait_tts=True
-                )
-            return "Не удалось найти любимые треки."
+            played = await self._play_from_likes(conn)
+            return played or "Не удалось найти любимые треки."
 
-        if not q and any(
-            w in t
-            for w in (
-                "включи какую-нибудь интересную музыку",
-                "включи интересную музыку",
-                "поставь интересную музыку",
-            )
-        ):
-            q = "relaxing jazz instrumental music"
+        if not q and self._is_bare_music_intent(t):
+            played = await self._play_from_likes(conn)
+            return played or "Не удалось найти любимые треки."
 
         if not q and t in (
             "включай",
@@ -945,11 +1231,12 @@ class MusicSkill:
             q = self.last_query
 
         if q:
+            self._reset_autoplay()
             self.last_query = q
             resolved = await self._resolve_track(q)
             if resolved:
                 title, url = resolved
-                track = {"title": title, "url": url}
+                track = self._make_track(title, url)
                 self.playlist.append(track)
                 self.index = len(self.playlist) - 1
                 return await self._start_track(

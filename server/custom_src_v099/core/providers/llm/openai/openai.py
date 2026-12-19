@@ -156,29 +156,8 @@ class CascadeLLMProvider:
         self._g4f_key = _pick_key("g4f_api_key", "G4F_API_KEY") or "g4f-local"
         self.g4f_timeout_sec = float(llm_cfg.get("g4f_timeout_sec", 25.0))
 
-        self.gemini_client = (
-            AsyncOpenAI(api_key=self._gemini_key, base_url=self._gemini_url)
-            if self._gemini_key
-            else None
-        )
-        self.groq_client = (
-            AsyncOpenAI(api_key=self._groq_key, base_url=self._groq_url)
-            if self._groq_key
-            else None
-        )
-        self.openai_client = (
-            AsyncOpenAI(api_key=self._openai_key, base_url=self._openai_url)
-            if self._openai_key
-            else None
-        )
-        self.g4f_client = (
-            AsyncOpenAI(
-                api_key=self._g4f_key,
-                base_url=self._g4f_url,
-                http_client=_g4f_http_client(),
-            )
-            if self._g4f_url
-            else None
+        self.gemini_client, self.groq_client, self.openai_client, self.g4f_client = (
+            self._new_clients()
         )
 
         self.forced_provider: Optional[str] = None
@@ -198,6 +177,27 @@ class CascadeLLMProvider:
         logger.bind(tag=TAG).info(
             "CascadeOpenAI: провайдеры с ключами — "
             + (", ".join(loaded) if loaded else "НИ ОДНОГО (cascade не будет работать)")
+        )
+
+    def _new_clients(self):
+        """Новый комплект AsyncOpenAI-клиентов (создавать в том loop, где будут вызывать)."""
+        return (
+            AsyncOpenAI(api_key=self._gemini_key, base_url=self._gemini_url)
+            if self._gemini_key
+            else None,
+            AsyncOpenAI(api_key=self._groq_key, base_url=self._groq_url)
+            if self._groq_key
+            else None,
+            AsyncOpenAI(api_key=self._openai_key, base_url=self._openai_url)
+            if self._openai_key
+            else None,
+            AsyncOpenAI(
+                api_key=self._g4f_key,
+                base_url=self._g4f_url,
+                http_client=_g4f_http_client(),
+            )
+            if self._g4f_url
+            else None,
         )
 
     @property
@@ -448,30 +448,11 @@ class CascadeLLMProvider:
         def _run_in_fresh_loop():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-            gem_client = (
-                AsyncOpenAI(api_key=self._gemini_key, base_url=self._gemini_url)
-                if self._gemini_key
-                else None
-            )
-            grq_client = (
-                AsyncOpenAI(api_key=self._groq_key, base_url=self._groq_url)
-                if self._groq_key
-                else None
-            )
-            oai_client = (
-                AsyncOpenAI(api_key=self._openai_key, base_url=self._openai_url)
-                if self._openai_key
-                else None
-            )
-            gfour_client = (
-                AsyncOpenAI(
-                    api_key=self._g4f_key,
-                    base_url=self._g4f_url,
-                    http_client=_g4f_http_client(),
-                )
-                if self._g4f_url
-                else None
-            )
+            # httpx-транспорты привязаны к loop: клиенты, созданные в
+            # основном loop, нельзя переиспользовать в свежем loop потока
+            # (иначе после close() остаются сокеты на закрытом loop и GC
+            # кидает RuntimeError('Event loop is closed') в aclose).
+            gem_client, grq_client, oai_client, gfour_client = self._new_clients()
             orig_gem, orig_grq, orig_oai, orig_g4f = (
                 self.gemini_client,
                 self.groq_client,
@@ -600,11 +581,40 @@ class CascadeLLMProvider:
         def _run_in_fresh_loop() -> str:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            # Свежий loop — свежие клиенты: persistent self.*_client привязаны
+            # к основному loop, использовать их здесь нельзя (см.
+            # response_with_functions). Закрываем до loop.close().
+            temp = self._new_clients()
+            orig = (
+                self.gemini_client,
+                self.groq_client,
+                self.openai_client,
+                self.g4f_client,
+            )
+            (
+                self.gemini_client,
+                self.groq_client,
+                self.openai_client,
+                self.g4f_client,
+            ) = temp
             try:
                 return loop.run_until_complete(_go())
             finally:
-                asyncio.set_event_loop(None)
-                loop.close()
+                try:
+                    closes = [c.close() for c in temp if c is not None]
+                    if closes:
+                        loop.run_until_complete(
+                            asyncio.gather(*closes, return_exceptions=True)
+                        )
+                finally:
+                    (
+                        self.gemini_client,
+                        self.groq_client,
+                        self.openai_client,
+                        self.g4f_client,
+                    ) = orig
+                    asyncio.set_event_loop(None)
+                    loop.close()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(_run_in_fresh_loop).result(timeout=60)

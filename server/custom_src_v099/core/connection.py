@@ -232,6 +232,15 @@ class ConnectionHandler:
             )
 
             self.device_id = self.headers.get("device-id", None)
+            # Client-Id устройства (Board::GetUuid) — ключ X-Key для HTTP-меню
+            # «Музыка»; регистрируем при WS-подключении.
+            try:
+                from core.skills.music_catalog import register_client_key
+
+                register_client_key(self.headers.get("client-id"))
+                register_client_key(self.headers.get("device-id"))
+            except Exception:
+                pass
 
             # 认证通过,继续处理
             self.websocket = ws

@@ -163,6 +163,8 @@ class SimpleHttpServer:
                         web.get("/news/source", self.handle_news_source_page),
                         web.get("/news/sources", self.handle_news_sources_get),
                         web.post("/news/sources", self.handle_news_sources_post),
+                        web.get("/music/categories", self.handle_music_categories),
+                        web.get("/music/tracks", self.handle_music_tracks),
                     ]
                 )
                 if not self._news_admin_key:
@@ -294,3 +296,55 @@ class SimpleHttpServer:
                 "sources": list_sources(),
             }
         )
+
+    # --- каталог меню «Музыка» (X-Key = Client-Id устройства) ----------------
+
+    def _music_request_allowed(self, request) -> bool:
+        from core.skills.music_catalog import is_client_key_allowed
+
+        key = request.headers.get("X-Key") or ""
+        return is_client_key_allowed(key)
+
+    async def handle_music_categories(self, request):
+        from core.skills.music_catalog import catalog_sections
+
+        if not self._music_request_allowed(request):
+            return web.json_response(
+                {"ok": False, "error": "unauthorized"}, status=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        return web.json_response(
+            {"ok": True, "sections": catalog_sections()},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_music_tracks(self, request):
+        from core.skills.music_catalog import (
+            get_section_page,
+            is_valid_section,
+        )
+
+        if not self._music_request_allowed(request):
+            return web.json_response(
+                {"ok": False, "error": "unauthorized"}, status=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        section = str(request.query.get("section") or "").strip().lower()
+        if not is_valid_section(section):
+            return web.json_response(
+                {"ok": False, "error": "bad section"}, status=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        offset = request.query.get("offset", "0")
+        limit = request.query.get("limit", "16")
+        try:
+            data = await get_section_page(section, offset=offset, limit=limit)
+        except Exception as exc:
+            self.logger.bind(tag=TAG).warning(f"music tracks failed: {repr(exc)}")
+            return web.json_response(
+                {"ok": False, "error": "catalog error"}, status=502,
+                headers={"Cache-Control": "no-store"},
+            )
+        payload = {"ok": True}
+        payload.update(data)
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
