@@ -3,6 +3,8 @@ from aiohttp import web
 from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
 from core.api.vision_handler import VisionHandler
+from core.admin_ui import ADMIN_HTML
+from core import site_settings
 
 TAG = __name__
 
@@ -108,6 +110,10 @@ class SimpleHttpServer:
         self.vision_handler = VisionHandler(config)
         news_config = config.get("news") if isinstance(config.get("news"), dict) else {}
         self._news_admin_key = str(news_config.get("admin_key") or "").strip()
+        try:
+            site_settings.init_site_settings(config)
+        except Exception as exc:
+            self.logger.bind(tag=TAG).warning(f"site_settings init failed: {exc!r}")
 
     def _get_websocket_url(self, local_ip: str, port: int) -> str:
         server_config = self.config["server"]
@@ -167,6 +173,21 @@ class SimpleHttpServer:
                         web.get("/music/tracks", self.handle_music_tracks),
                     ]
                 )
+                app.add_routes(
+                    [
+                        web.get("/admin", self.handle_admin_page),
+                        web.get("/admin/", self.handle_admin_page),
+                        web.post("/admin/api/login", self.handle_admin_login),
+                        web.post("/admin/api/logout", self.handle_admin_logout),
+                        web.get("/admin/api/me", self.handle_admin_me),
+                        web.post("/admin/api/password", self.handle_admin_password),
+                        web.get("/admin/api/settings", self.handle_admin_settings_get),
+                        web.post("/admin/api/settings", self.handle_admin_settings_post),
+                        web.post("/admin/api/device", self.handle_admin_device_post),
+                        web.post("/admin/api/llm", self.handle_admin_llm_post),
+                        web.post("/admin/api/news", self.handle_admin_news_post),
+                    ]
+                )
                 if not self._news_admin_key:
                     try:
                         from core.skills.news import read_news_config
@@ -195,6 +216,224 @@ class SimpleHttpServer:
 
             self.logger.bind(tag=TAG).error(f"错误堆栈: {traceback.format_exc()}")
             raise
+
+    # --- Админка сайта: пользователи, устройства, LLM, новости ------------
+
+    _ADMIN_COOKIE = "xz_admin"
+
+    def _admin_user(self, request):
+        token = request.cookies.get(self._ADMIN_COOKIE) or request.headers.get(
+            "X-Admin-Token"
+        )
+        return site_settings.check_token(token)
+
+    def _admin_unauthorized(self):
+        return web.json_response(
+            {"ok": False, "error": "unauthorized"},
+            status=401,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_admin_page(self, request):
+        return web.Response(
+            text=ADMIN_HTML,
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_admin_login(self, request):
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        username = str((payload or {}).get("login") or "").strip()
+        password = str((payload or {}).get("password") or "")
+        token = site_settings.verify_login(username, password)
+        if not token:
+            return web.json_response(
+                {"ok": False, "error": "неверный логин или пароль"}, status=401
+            )
+        resp = web.json_response({"ok": True, "user": username})
+        resp.set_cookie(
+            self._ADMIN_COOKIE,
+            token,
+            path="/admin",
+            httponly=True,
+            samesite="Lax",
+            max_age=7 * 24 * 3600,
+        )
+        return resp
+
+    async def handle_admin_logout(self, request):
+        token = request.cookies.get(self._ADMIN_COOKIE) or request.headers.get(
+            "X-Admin-Token"
+        )
+        site_settings.logout_token(token)
+        resp = web.json_response({"ok": True})
+        resp.del_cookie(self._ADMIN_COOKIE, path="/admin")
+        return resp
+
+    async def handle_admin_me(self, request):
+        user = self._admin_user(request)
+        return web.json_response(
+            {"ok": True, "user": user}, headers={"Cache-Control": "no-store"}
+        )
+
+    async def handle_admin_password(self, request):
+        user = self._admin_user(request)
+        if not user:
+            return self._admin_unauthorized()
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        ok, msg = site_settings.change_password(
+            user,
+            str((payload or {}).get("old_password") or ""),
+            str((payload or {}).get("new_password") or ""),
+        )
+        if not ok:
+            return web.json_response({"ok": False, "error": msg}, status=400)
+        return web.json_response({"ok": True, "message": msg})
+
+    async def handle_admin_settings_get(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            return web.json_response(
+                {"ok": True, **site_settings.get_settings_view()},
+                headers={"Cache-Control": "no-store"},
+            )
+        except Exception as exc:
+            self.logger.bind(tag=TAG).error(f"admin settings get: {exc!r}")
+            return web.json_response(
+                {"ok": False, "error": "не удалось прочитать настройки"}, status=500
+            )
+
+    async def handle_admin_settings_post(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        ok, msg = site_settings.save_global_settings(payload)
+        if not ok:
+            return web.json_response({"ok": False, "error": msg}, status=400)
+        return web.json_response({"ok": True, "message": msg})
+
+    async def handle_admin_device_post(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-объект"}, status=400
+            )
+        action = str(payload.get("action") or "save")
+        if action == "delete":
+            existed = site_settings.delete_device(payload.get("mac"))
+            if not existed:
+                return web.json_response(
+                    {"ok": False, "error": "устройство не найдено"}, status=404
+                )
+            return web.json_response({"ok": True})
+        if action == "save":
+            ok, res = site_settings.save_device(payload)
+            if not ok:
+                return web.json_response({"ok": False, "error": res}, status=400)
+            return web.json_response({"ok": True, "device": res})
+        return web.json_response(
+            {"ok": False, "error": "неизвестное действие"}, status=400
+        )
+
+    async def handle_admin_llm_post(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        ok, msg = site_settings.save_llm_settings(payload)
+        if not ok:
+            return web.json_response({"ok": False, "error": msg}, status=400)
+        return web.json_response({"ok": True, "message": msg})
+
+    async def handle_admin_news_post(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        from core.skills.news import (
+            add_source,
+            is_builtin_source,
+            remove_source,
+            save_overlay,
+            set_default_source,
+        )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-объект"}, status=400
+            )
+        actions = [name for name in ("default", "add", "del") if name in payload]
+        if len(actions) != 1:
+            return web.json_response(
+                {"ok": False, "error": "нужно ровно одно поле: default, add или del"},
+                status=400,
+            )
+        try:
+            action = actions[0]
+            if action == "default":
+                if not set_default_source(payload["default"]):
+                    return web.json_response(
+                        {"ok": False, "error": "источник не найден"}, status=400
+                    )
+            elif action == "add":
+                entry = payload["add"]
+                if not isinstance(entry, dict):
+                    return web.json_response(
+                        {"ok": False, "error": "add: объект {name, url, count?}"},
+                        status=400,
+                    )
+                add_source(entry.get("name"), entry.get("url"), entry.get("count"))
+            else:
+                if is_builtin_source(payload.get("del")):
+                    return web.json_response(
+                        {"ok": False, "error": "встроенный источник удалить нельзя"},
+                        status=400,
+                    )
+                if not remove_source(payload.get("del")):
+                    return web.json_response(
+                        {"ok": False, "error": "источник не найден"}, status=404
+                    )
+            save_overlay()
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            self.logger.bind(tag=TAG).error(f"admin news: {exc!r}")
+            return web.json_response(
+                {"ok": False, "error": "не удалось сохранить источник"}, status=500
+            )
+        return web.json_response({"ok": True})
 
     # --- Админка источников новостей (скилл core/skills/news.py) -----------
 

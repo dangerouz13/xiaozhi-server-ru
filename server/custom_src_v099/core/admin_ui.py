@@ -1,0 +1,412 @@
+# -*- coding: utf-8 -*-
+"""HTML/JS админки xiaozhi (раздаётся core/http_server.py по /admin)."""
+
+ADMIN_HTML = """<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Админка xiaozhi</title>
+<style>
+*{box-sizing:border-box}
+body{background:#12151a;color:#e6e8ec;font-family:system-ui,Arial,sans-serif;margin:0;padding:20px}
+.wrap{max-width:1040px;margin:0 auto}
+h1{font-size:20px;margin:0 0 4px}
+h2{font-size:16px;margin:18px 0 8px}
+.hint{color:#8a919e;font-size:13px;line-height:1.4}
+.hidden{display:none!important}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+.tab{background:#1e2229;border:1px solid #2c323d;color:#cfd4dc;border-radius:8px;padding:8px 12px;cursor:pointer}
+.tab.active{background:#2b4a7d;border-color:#4f8cff;color:#fff}
+.card{background:#1a1e25;border:1px solid #2a303a;border-radius:10px;padding:14px;margin-bottom:14px}
+label{display:block;font-size:12px;color:#9aa3b0;margin:8px 0 4px}
+input,textarea,select{width:100%;background:#12151a;border:1px solid #2c323d;color:#e6e8ec;border-radius:6px;padding:8px;font:inherit}
+textarea{min-height:84px;resize:vertical}
+button{background:#2c323d;border:1px solid #3a4250;color:#e6e8ec;border-radius:6px;padding:7px 11px;cursor:pointer;font:inherit}
+button:hover{background:#3a4250}
+button.primary{background:#2b5fb8;border-color:#4f8cff;color:#fff}
+button.primary:hover{background:#3a6fd0}
+button.danger{color:#ffb4b4;border-color:#6a3a3a}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #262c36;vertical-align:top}
+th{color:#8a919e;font-weight:500}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+#msg{position:fixed;right:16px;bottom:16px;background:#22312a;border:1px solid #3c6b4f;color:#b9e6c8;padding:10px 14px;border-radius:8px;max-width:420px;display:none;z-index:99}
+#msg.err{background:#3a1f22;border-color:#7a3b3b;color:#ffc9c9}
+.login{max-width:380px;margin:60px auto;background:#1a1e25;border:1px solid #2a303a;border-radius:12px;padding:22px}
+.badge{display:inline-block;font-size:11px;color:#9aa3b0;border:1px solid #2c323d;border-radius:4px;padding:1px 5px;margin-left:4px}
+</style>
+</head>
+<body>
+<div id="msg"></div>
+
+<div id="login" class="login hidden">
+  <h1>Вход в админку</h1>
+  <p class="hint">Логин и пароль администратора. Первый запуск: admin / admin (смените пароль в разделе «Аккаунт»).</p>
+  <label>Логин</label>
+  <input id="l_user" autocomplete="username" value="admin">
+  <label>Пароль</label>
+  <input id="l_pass" type="password" autocomplete="current-password">
+  <div class="actions"><button class="primary" onclick="doLogin()">Войти</button></div>
+</div>
+
+<div id="app" class="wrap hidden">
+  <div class="top">
+    <div><h1>Админка xiaozhi</h1><div class="hint">Устройства по MAC, характер, прощание, новости и LLM.</div></div>
+    <div><span id="who" class="hint"></span> <button onclick="doLogout()">Выйти</button></div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="devices" onclick="showTab('devices')">Устройства</button>
+    <button class="tab" data-tab="global" onclick="showTab('global')">По умолчанию</button>
+    <button class="tab" data-tab="news" onclick="showTab('news')">Новости</button>
+    <button class="tab" data-tab="llm" onclick="showTab('llm')">LLM</button>
+    <button class="tab" data-tab="account" onclick="showTab('account')">Аккаунт</button>
+  </div>
+
+  <div id="tab-devices">
+    <div class="card">
+      <h2 id="dev_form_title">Добавить устройство</h2>
+      <div class="row">
+        <div><label>MAC-адрес *</label><input id="d_mac" placeholder="aa:bb:cc:dd:ee:ff"></div>
+        <div><label>Название устройства</label><input id="d_name" placeholder="Кухня / Спальня"></div>
+        <div><label>Имя ассистента</label><input id="d_aname" placeholder="Алиса / Джарвис"></div>
+      </div>
+      <label>Характер и манера общения (пусто = как в «По умолчанию»)</label>
+      <textarea id="d_char" placeholder="Добрый, с чувством юмора, говорит коротко..."></textarea>
+      <div class="row">
+        <div><label>Фраза прощания</label><input id="d_farewell" placeholder="До новых встреч!"></div>
+        <div><label>Источник новостей</label><select id="d_news"></select></div>
+        <div><label>Модель LLM (переопределение, пусто = глобальная)</label><input id="d_model" list="models_list" placeholder="gemini-flash-latest"></div>
+      </div>
+      <div class="actions">
+        <button class="primary" onclick="saveDevice()">Сохранить устройство</button>
+        <button onclick="resetDeviceForm()">Очистить форму</button>
+        <button class="danger hidden" id="dev_del_btn" onclick="deleteDevice()">Удалить</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Зарегистрированные устройства</h2>
+      <table><thead><tr><th>MAC</th><th>Название</th><th>Характер</th><th>Прощание</th><th>Новости</th><th>Модель</th><th>Был в сети</th><th></th></tr></thead>
+      <tbody id="dev_rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Обнаруженные устройства</h2>
+      <p class="hint">Устройства, подключавшиеся к серверу, но ещё не зарегистрированные в админке.</p>
+      <table><thead><tr><th>Device-Id</th><th>Client-Id</th><th>Последний коннект</th><th></th></tr></thead>
+      <tbody id="seen_rows"></tbody></table>
+    </div>
+  </div>
+
+  <div id="tab-global" class="hidden">
+    <div class="card">
+      <h2>Настройки по умолчанию</h2>
+      <p class="hint">Применяются ко всем устройствам, у которых не заданы свои значения.</p>
+      <div class="row">
+        <div><label>Имя ассистента</label><input id="g_aname"></div>
+        <div><label>Фраза прощания</label><input id="g_farewell"></div>
+        <div><label>Источник новостей</label><select id="g_news"></select></div>
+      </div>
+      <label>Характер и манера общения</label>
+      <textarea id="g_char"></textarea>
+      <div class="actions"><button class="primary" onclick="saveGlobal()">Сохранить</button></div>
+    </div>
+  </div>
+
+  <div id="tab-news" class="hidden">
+    <div class="card">
+      <h2>Источник новостей по умолчанию</h2>
+      <div id="news_srcs"></div>
+    </div>
+    <div class="card">
+      <h2>Добавить RSS-источник</h2>
+      <div class="row">
+        <div><label>Название (1-30 символов)</label><input id="n_name"></div>
+        <div><label>URL RSS</label><input id="n_url" placeholder="https://example.com/rss"></div>
+        <div><label>Новостей за выпуск (1-20, необязательно)</label><input id="n_count" type="number" min="1" max="20"></div>
+      </div>
+      <div class="actions"><button class="primary" onclick="addNewsSource()">Добавить</button></div>
+    </div>
+  </div>
+
+  <div id="tab-llm" class="hidden">
+    <div class="card">
+      <h2>Модели и балансировка</h2>
+      <div class="row">
+        <div><label>Основная модель (primary)</label><input id="llm_primary" list="models_list"></div>
+        <div><label>Режим выбора моделей</label><select id="llm_balancing">
+          <option value="priority">Приоритет и запасная цепочка (sticky)</option>
+          <option value="round_robin">Балансировка Round-Robin</option>
+        </select></div>
+        <div><label>Таймаут основной модели, сек</label><input id="llm_timeout" type="number" min="1" max="60" step="0.5"></div>
+      </div>
+      <label>Запасная цепочка моделей (по порядку приоритета, одна на строку)</label>
+      <textarea id="llm_chain" class="mono"></textarea>
+      <p class="hint">Формат: <span class="mono">gemini-flash-latest</span>, <span class="mono">groq:openai/gpt-oss-120b</span>, <span class="mono">openai:gpt-5.4-mini</span>, <span class="mono">g4f:auto</span>. Пустой ключ провайдера — используется ключ из .config.yaml.</p>
+      <datalist id="models_list"></datalist>
+    </div>
+    <div class="card">
+      <h2>API-ключи провайдеров</h2>
+      <div id="llm_providers"></div>
+      <div class="actions"><button class="primary" onclick="saveLlm()">Сохранить LLM</button></div>
+      <p class="hint">Ключи хранятся в data/site_settings.json (не в публичном git), в ответах API показываются только маски.</p>
+    </div>
+  </div>
+
+  <div id="tab-account" class="hidden">
+    <div class="card">
+      <h2>Смена пароля</h2>
+      <div class="row">
+        <div><label>Текущий пароль</label><input id="p_old" type="password" autocomplete="current-password"></div>
+        <div><label>Новый пароль</label><input id="p_new" type="password" autocomplete="new-password"></div>
+      </div>
+      <div class="actions"><button class="primary" onclick="changePassword()">Сменить пароль</button></div>
+    </div>
+  </div>
+</div>
+
+<script>
+var DATA = null;
+var EDIT_MAC = null;
+var MODELS = {};
+
+function toast(text, err){
+  var el=document.getElementById('msg');
+  el.textContent=text; el.className=err?'err':''; el.style.display='block';
+  clearTimeout(window._toastT);
+  window._toastT=setTimeout(function(){ el.style.display='none'; }, 3500);
+}
+function esc(s){
+  return String(s==null?'':s).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+async function api(path, opts){
+  opts = opts || {};
+  opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers||{});
+  opts.credentials = 'same-origin';
+  var r = await fetch(path, opts);
+  var data = null;
+  try { data = await r.json(); } catch(e) {}
+  if(r.status === 401){ showLogin(); throw new Error('Требуется вход'); }
+  if(!r.ok || (data && data.ok === false)){
+    throw new Error((data && data.error) || ('HTTP ' + r.status));
+  }
+  return data;
+}
+function showLogin(){
+  document.getElementById('app').classList.add('hidden');
+  document.getElementById('login').classList.remove('hidden');
+}
+function showApp(){
+  document.getElementById('login').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+}
+async function doLogin(){
+  try{
+    var res = await fetch('/admin/api/login', {
+      method:'POST', credentials:'same-origin',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({login:l_user.value, password:l_pass.value})
+    }).then(function(r){return r.json();});
+    if(!res.ok){ toast(res.error || 'Неверный логин или пароль', true); return; }
+    l_pass.value='';
+    await loadAll();
+  }catch(e){ toast(e.message, true); }
+}
+async function doLogout(){
+  try{ await fetch('/admin/api/logout',{method:'POST',credentials:'same-origin'}); }catch(e){}
+  showLogin();
+}
+function showTab(name){
+  document.querySelectorAll('.tab').forEach(function(b){ b.classList.toggle('active', b.dataset.tab===name); });
+  ['devices','global','news','llm','account'].forEach(function(t){
+    document.getElementById('tab-'+t).classList.toggle('hidden', t!==name);
+  });
+}
+function fillNewsSelect(sel, current, allowEmpty){
+  sel.innerHTML='';
+  if(allowEmpty){ var o=document.createElement('option'); o.value=''; o.textContent='— как по умолчанию —'; sel.appendChild(o); }
+  (DATA.sources||[]).forEach(function(s){
+    var o=document.createElement('option'); o.value=s.key; o.textContent=s.name + ' (' + s.key + ')'; sel.appendChild(o);
+  });
+  if(current && !Array.from(sel.options).some(function(o){return o.value===current;})){
+    var o=document.createElement('option'); o.value=current; o.textContent=current; sel.appendChild(o);
+  }
+  sel.value = current || '';
+}
+function loadModels(){
+  MODELS = (DATA.llm && DATA.llm.model_names) || {};
+  var dl=document.getElementById('models_list'); dl.innerHTML='';
+  Object.keys(MODELS).forEach(function(k){
+    var o=document.createElement('option'); o.value=k; o.label=MODELS[k]; dl.appendChild(o);
+  });
+}
+function fmtTime(ts){
+  if(!ts) return '—';
+  try{ return new Date(ts*1000).toLocaleString('ru-RU'); }catch(e){ return String(ts); }
+}
+function renderDevices(){
+  var tb=document.getElementById('dev_rows'); tb.innerHTML='';
+  (DATA.devices||[]).forEach(function(d){
+    var tr=document.createElement('tr');
+    var short = d.character ? d.character.slice(0,60) + (d.character.length>60?'…':'') : 'по умолчанию';
+    tr.innerHTML = '<td class="mono">'+esc(d.mac)+'</td><td>'+esc(d.name||'—')+'</td><td>'+esc(short)+'</td><td>'+esc(d.farewell_phrase||'—')+'</td><td>'+esc(d.news_source||'—')+'</td><td class="mono">'+esc(d.model_override||'—')+'</td><td>'+esc(fmtTime(d.last_seen))+'</td>'+
+      '<td><button onclick="editDevice(\\''+esc(d.mac)+'\\')">Изм.</button></td>';
+    tb.appendChild(tr);
+  });
+  var sb=document.getElementById('seen_rows'); sb.innerHTML='';
+  var seen = (DATA.seen||[]).filter(function(s){ return !(DATA.devices||[]).some(function(d){return d.mac===s.device_id;}); });
+  if(!seen.length){
+    sb.innerHTML='<tr><td colspan="4" class="hint">Пока нет обнаруженных устройств</td></tr>';
+  }
+  seen.forEach(function(s){
+    var tr=document.createElement('tr');
+    tr.innerHTML='<td class="mono">'+esc(s.device_id)+'</td><td class="mono">'+esc(s.client_id||'—')+'</td><td>'+esc(fmtTime(s.last_seen))+'</td><td><button onclick="prefillMac(\\''+esc(s.mac||s.device_id)+'\\')">Зарегистрировать</button></td>';
+    sb.appendChild(tr);
+  });
+}
+function editDevice(mac){
+  var d=(DATA.devices||[]).find(function(x){return x.mac===mac;});
+  if(!d) return;
+  EDIT_MAC=mac;
+  document.getElementById('dev_form_title').textContent='Устройство '+mac;
+  d_mac.value=d.mac; d_name.value=d.name||''; d_aname.value=d.assistant_name||'';
+  d_char.value=d.character||''; d_farewell.value=d.farewell_phrase||'';
+  fillNewsSelect(d_news, d.news_source||'', true);
+  d_model.value=d.model_override||'';
+  document.getElementById('dev_del_btn').classList.remove('hidden');
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+function prefillMac(mac){
+  resetDeviceForm();
+  d_mac.value=mac || '';
+  document.getElementById('dev_form_title').textContent='Регистрация '+d_mac.value;
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+function resetDeviceForm(){
+  EDIT_MAC=null;
+  document.getElementById('dev_form_title').textContent='Добавить устройство';
+  d_mac.value=''; d_name.value=''; d_aname.value=''; d_char.value=''; d_farewell.value=''; d_model.value='';
+  fillNewsSelect(d_news, '', true);
+  document.getElementById('dev_del_btn').classList.add('hidden');
+}
+async function saveDevice(){
+  try{
+    var body={action:'save', mac:d_mac.value, name:d_name.value, assistant_name:d_aname.value,
+      character:d_char.value, farewell_phrase:d_farewell.value, news_source:d_news.value, model_override:d_model.value};
+    await api('/admin/api/device',{method:'POST', body:JSON.stringify(body)});
+    toast('Устройство сохранено');
+    resetDeviceForm(); await loadAll();
+  }catch(e){ toast(e.message, true); }
+}
+async function deleteDevice(){
+  if(!EDIT_MAC || !confirm('Удалить устройство '+EDIT_MAC+'?')) return;
+  try{
+    await api('/admin/api/device',{method:'POST', body:JSON.stringify({action:'delete', mac:EDIT_MAC})});
+    toast('Устройство удалено'); resetDeviceForm(); await loadAll();
+  }catch(e){ toast(e.message, true); }
+}
+function renderGlobal(){
+  var g=DATA.global||{};
+  g_aname.value=g.assistant_name||''; g_char.value=g.character||''; g_farewell.value=g.farewell_phrase||'';
+  fillNewsSelect(g_news, g.news_source||'', true);
+}
+async function saveGlobal(){
+  try{
+    await api('/admin/api/settings',{method:'POST', body:JSON.stringify({
+      assistant_name:g_aname.value, character:g_char.value,
+      farewell_phrase:g_farewell.value, news_source:g_news.value
+    })});
+    toast('Настройки по умолчанию сохранены'); await loadAll();
+  }catch(e){ toast(e.message, true); }
+}
+function renderNews(){
+  var box=document.getElementById('news_srcs'); box.innerHTML='';
+  var news=DATA.news||{}; var sources=news.sources||[];
+  sources.forEach(function(s){
+    var row=document.createElement('div');
+    row.style.cssText='display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #262c36';
+    var radio='<input type="radio" style="width:auto" name="newsdef" '+((s.key===news.default)?'checked':'')+' onchange="setNewsDefault(\\''+esc(s.key)+'\\')">';
+    row.innerHTML=radio+'<b>'+esc(s.name)+'</b><span class="hint mono">'+esc(s.url)+'</span>'+
+      (s.builtin?'<span class="badge">встроенный</span>':'<span class="badge">свой'+(s.count?(' x'+s.count):'')+'</span>')+
+      (!s.builtin?'<button class="danger" onclick="delNewsSource(\\''+esc(s.key)+'\\')">Удалить</button>':'');
+    box.appendChild(row);
+  });
+}
+async function newsPost(body){
+  try{
+    await api('/admin/api/news',{method:'POST', body:JSON.stringify(body)});
+    toast('Источники новостей обновлены'); await loadAll();
+  }catch(e){ toast(e.message, true); }
+}
+function setNewsDefault(key){ newsPost({default:key}); }
+function delNewsSource(key){ if(confirm('Удалить источник «'+key+'»?')) newsPost({del:key}); }
+function addNewsSource(){
+  var body={add:{name:n_name.value, url:n_url.value}};
+  if(n_count.value) body.add.count=parseInt(n_count.value,10);
+  newsPost(body);
+  n_name.value=''; n_url.value=''; n_count.value='';
+}
+function renderLlm(){
+  var l=DATA.llm||{};
+  llm_primary.value=l.primary_model||'';
+  llm_balancing.value=l.balancing||'priority';
+  llm_timeout.value=l.timeout_sec||8;
+  llm_chain.value=(l.fallback_chain||[]).join('\\n');
+  var box=document.getElementById('llm_providers'); box.innerHTML='';
+  Object.keys(l.providers||{}).forEach(function(prov){
+    var p=l.providers[prov];
+    var div=document.createElement('div');
+    div.style.cssText='padding:10px 0;border-bottom:1px solid #262c36';
+    var ph = p.has_key ? ('сохранён ' + p.key_mask + ' — оставьте пустым, чтобы не менять') : 'ключ не задан';
+    div.innerHTML='<h2>'+esc(p.title)+' <span class="badge">'+(p.key_source==='site'?'из админки':(p.key_source==='config'?'из .config.yaml':'нет ключа'))+'</span></h2>'+
+      '<div class="row"><div><label>API-ключ</label><input id="k_'+prov+'" type="password" autocomplete="off" placeholder="'+esc(ph)+'"></div>'+
+      '<div><label>Base URL</label><input id="u_'+prov+'" value="'+esc(p.base_url||'')+'"></div></div>';
+    box.appendChild(div);
+  });
+}
+async function saveLlm(){
+  var providers={};
+  Object.keys((DATA.llm||{}).providers||{}).forEach(function(prov){
+    var keyEl=document.getElementById('k_'+prov); var urlEl=document.getElementById('u_'+prov);
+    providers[prov]={api_key:keyEl?keyEl.value:'', base_url:urlEl?urlEl.value:''};
+  });
+  try{
+    await api('/admin/api/llm',{method:'POST', body:JSON.stringify({
+      primary_model:llm_primary.value, fallback_chain:llm_chain.value,
+      balancing:llm_balancing.value, timeout_sec:llm_timeout.value, providers:providers
+    })});
+    toast('Настройки LLM сохранены (применяются к новым сессиям)');
+    await loadAll();
+  }catch(e){ toast(e.message, true); }
+}
+async function changePassword(){
+  try{
+    await api('/admin/api/password',{method:'POST', body:JSON.stringify({old_password:p_old.value, new_password:p_new.value})});
+    p_old.value=''; p_new.value=''; toast('Пароль изменён');
+  }catch(e){ toast(e.message, true); }
+}
+async function loadAll(){
+  try{
+    var me = await api('/admin/api/me');
+    if(!me.user){ showLogin(); return; }
+    document.getElementById('who').textContent=me.user;
+    DATA = await api('/admin/api/settings');
+    loadModels();
+    fillNewsSelect(d_news, '', true);
+    resetDeviceForm();
+    renderDevices();
+    renderGlobal();
+    renderNews();
+    renderLlm();
+    showApp();
+  }catch(e){ if(e.message!=='Требуется вход') toast(e.message,true); }
+}
+document.getElementById('l_pass').addEventListener('keydown', function(ev){ if(ev.key==='Enter') doLogin(); });
+loadAll();
+</script>
+</body></html>"""

@@ -56,11 +56,20 @@ _WORDS_TO_NUM = {
 }
 
 
-def _is_farewell(reply: str) -> bool:
+def _is_farewell(reply: str, custom_phrase: Optional[str] = None) -> bool:
     text = (reply or "").strip()
     if not text or len(text) > _FAREWELL_MAX_LEN:
         return False
-    return bool(_FAREWELL_RE.search(text))
+    if _FAREWELL_RE.search(text):
+        return True
+    phrase = (custom_phrase or "").strip()
+    if phrase:
+        norm_text = re.sub(r"\s+", " ", text.lower()).strip(" !.,…")
+        norm_phrase = re.sub(r"\s+", " ", phrase.lower()).strip(" !.,…")
+        if norm_phrase and len(norm_text) <= max(_FAREWELL_MAX_LEN, len(norm_phrase) + 40):
+            if norm_text.endswith(norm_phrase) or norm_phrase in norm_text:
+                return True
+    return False
 
 
 def _parse_volume_command(text: str, current_vol: int) -> Optional[int]:

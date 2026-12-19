@@ -938,6 +938,16 @@ class ConnectionHandler:
 
     async def _initialize_private_config_async(self):
         """从接口异步获取差异化配置（异步版本，不阻塞主循环）"""
+        # Локальная админка (data/site_settings.json): характер, прощание,
+        # источник новостей и LLM-настройки по MAC устройства.
+        try:
+            from core.site_settings import apply_to_connection
+
+            apply_to_connection(self)
+        except Exception as _ss_exc:
+            self.logger.bind(tag=TAG).warning(
+                f"site_settings apply failed: {_ss_exc!r}"
+            )
         if not self.read_config_from_api:
             self.need_bind = False
             self.bind_completed_event.set()

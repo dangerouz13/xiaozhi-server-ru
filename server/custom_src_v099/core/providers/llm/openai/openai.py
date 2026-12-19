@@ -163,6 +163,9 @@ class CascadeLLMProvider:
         self.forced_provider: Optional[str] = None
         self.active_model: str = self.primary_model
         self._sticky_wins: int = 0  # успехи резервной модели подряд (балансировщик)
+        # priority (sticky, по умолчанию) | round_robin (ротация моделей)
+        self.balancing = str(llm_cfg.get("balancing") or "priority").strip().lower()
+        self._rr_counter: int = 0
 
         loaded = [
             name
@@ -364,26 +367,36 @@ class CascadeLLMProvider:
                 "gemini-flash-latest",
             ]
         else:
-            candidates = [self.primary_model] + [
+            base_chain = [self.primary_model] + [
                 m for m in self.fallback_chain if m != self.primary_model
             ]
-            # Балансировщик: последняя успешная модель идёт первой, иначе
-            # каждый запрос снова долбит упавшую primary до конца таймаута.
-            # Каждое 5-е обращение — probe primary (при успехе активная
-            # модель меняется на primary штатно, при провале липкость
-            # продолжается; active_model при probe не трогаем).
-            if (
-                self.active_model in candidates
-                and self.active_model != self.primary_model
-            ):
-                self._sticky_wins += 1
-                if self._sticky_wins >= 5:
-                    self._sticky_wins = 0
+            if self.balancing == "round_robin":
+                available_base = self._available(base_chain)
+                if available_base:
+                    idx = self._rr_counter % len(available_base)
+                    self._rr_counter += 1
+                    candidates = available_base[idx:] + available_base[:idx]
                 else:
-                    candidates.remove(self.active_model)
-                    candidates.insert(0, self.active_model)
+                    candidates = base_chain
             else:
-                self._sticky_wins = 0
+                candidates = base_chain
+                # Балансировщик: последняя успешная модель идёт первой, иначе
+                # каждый запрос снова долбит упавшую primary до конца таймаута.
+                # Каждое 5-е обращение — probe primary (при успехе активная
+                # модель меняется на primary штатно, при провале липкость
+                # продолжается; active_model при probe не трогаем).
+                if (
+                    self.active_model in candidates
+                    and self.active_model != self.primary_model
+                ):
+                    self._sticky_wins += 1
+                    if self._sticky_wins >= 5:
+                        self._sticky_wins = 0
+                    else:
+                        candidates.remove(self.active_model)
+                        candidates.insert(0, self.active_model)
+                else:
+                    self._sticky_wins = 0
 
         # Модели провайдеров без ключа сразу исключаются из цепочки,
         # иначе на каждый ответ сыпется WARNING на каждую gemini-модель.

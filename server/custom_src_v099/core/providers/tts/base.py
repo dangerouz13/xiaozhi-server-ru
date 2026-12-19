@@ -82,6 +82,9 @@ class TTSProviderBase(ABC):
         # 流式滑动窗口：待匹配的缓存文本
         self._pending_prefix = ""
         self.tts_text_buff = []
+        # Русский текст: точки/многоточие/перевод строки — полноценные границы
+        # предложений. Запятую в first-sentence не используем: разрез по ней
+        # («...во второй раз, и досталась...») рвал мысль на несвязные фрагменты.
         self.punctuations = (
             "。",
             "？",
@@ -91,21 +94,11 @@ class TTSProviderBase(ABC):
             "；",
             ";",
             "：",
+            ".",
+            "…",
+            "\n",
         )
-        self.first_sentence_punctuations = (
-            "，",
-            "~",
-            "、",
-            ",",
-            "。",
-            "？",
-            "?",
-            "！",
-            "!",
-            "；",
-            ";",
-            "：",
-        )
+        self.first_sentence_punctuations = self.punctuations
         self.processed_chars = 0
         self.is_first_sentence = True
 
@@ -240,6 +233,11 @@ class TTSProviderBase(ABC):
         # 保留原始文本用于日志/显示
         original_text = text
         text = MarkdownCleaner.clean_markdown(text)
+        try:
+            from core.providers.tts.ru_normalizer import normalize_ru_tts_text
+            text = normalize_ru_tts_text(text)
+        except Exception:
+            pass
         if self._correct_words_pattern:
             text = self._correct_words_pattern.sub(lambda m: self.correct_words[m.group(0)], text)
         max_repeat_time = 5
@@ -547,24 +545,79 @@ class TTSProviderBase(ABC):
     # 德语句子的切分只能靠“不平衡就顺延”保守处理（最终由 flush 兜底）。
     _CLOSERS = '」』”》）"»“】〉］]'
     _QUOTE_CHARS = "".join(ch for pair in _QUOTE_PAIRS for ch in pair)
-    # 数字内部的分隔符不是句末：1,280 / 1，280 的逗号，15：30 的冒号。
+    # 数字内部的分隔符不是句末：1,280 / 1，280 的逗号，15：30 的冒号，2.5 的点。
     _NUMERIC_COMMAS = frozenset(",，")
     _NUMERIC_COLONS = frozenset("：")
+    _NUMERIC_PERIODS = frozenset(".")
+
+    # Русские сокращения, после которых точка не является концом предложения.
+    _DOT_ABBREV = frozenset(
+        {
+            "ул", "кв", "им", "обл", "пос", "дер", "проф", "акад", "доц",
+            "руб", "коп", "долл", "тыс", "млн", "млрд", "гг", "вв", "др", "пр",
+            "г", "в", "д", "е", "к", "н", "п", "т", "с", "м",
+        }
+    )
 
     @classmethod
     def _is_numeric_separator(cls, text: str, index: int) -> bool:
-        """数字里的逗号、冒号不能当断句点。
+        """数字里的逗号、冒号、点不能当断句点。
 
-        千分位（1,280、1，280）和时刻（15：30）要留在同一段里交给 TTS。
-        分隔符紧跟在数字后面、后一个字符还没到时也先不切，避免流式把
-        1,280 切成「1」；后一个字符到达后，只有数字才确认它是数字分隔符。
+        千分位（1,280、1，280）、时刻（15：30）和 десятичные дроби (2.5) 要留
+        在同一段里交给 TTS。分隔符紧跟在数字后面、后一个字符还没到时也先不切，
+        避免流式把 1,280 切成「1」；后一个字符到达后，只有数字才确认它是数字
+        分隔符。
         """
         if index <= 0 or not text[index - 1].isdigit():
             return False
         ch = text[index]
+        if ch in cls._NUMERIC_PERIODS:
+            # 2.5 — десятичная точка; в конце буфера ждём следующий символ.
+            return index + 1 >= len(text) or text[index + 1].isdigit()
         if ch not in cls._NUMERIC_COMMAS and ch not in cls._NUMERIC_COLONS:
             return False
         return index + 1 >= len(text) or text[index + 1].isdigit()
+
+    @classmethod
+    def _is_protected_dot(cls, text: str, index: int) -> bool:
+        """Точка внутри многоточия, сокращения или инициалов — не граница фразы."""
+        if text[index] != ".":
+            return False
+        n = len(text)
+        # Точка в конце буфера: ждём следующий символ — это может быть начало
+        # многоточия «...», которое иначе разрезалось бы на фрагменты.
+        # Если поток кончился, остаток сольётся в LAST-флаше.
+        if index + 1 >= n:
+            return True
+        # Многоточие «...»/«…»: режем только по последней точке серии.
+        if text[index + 1] == ".":
+            return True
+        if index > 0 and text[index - 1] == ".":
+            # Последняя точка многоточия — валидная граница (если дальше не точка).
+            return False
+        # Инициалы и сокращения: ул., т.е., А. С. Пушкин, 2026 г.
+        j = index - 1
+        while j >= 0 and text[j].isalpha():
+            j -= 1
+        token = text[j + 1 : index]
+        if token:
+            if token.lower() in cls._DOT_ABBREV:
+                return True
+            # Одиночная буква — инициал или компонент сокращения «т. е.»
+            if len(token) == 1:
+                return True
+        return False
+
+    @classmethod
+    def _is_split_candidate(cls, text: str, index: int, punctuations) -> bool:
+        ch = text[index]
+        if ch not in punctuations:
+            return False
+        if cls._is_numeric_separator(text, index):
+            return False
+        if cls._is_protected_dot(text, index):
+            return False
+        return True
 
     @classmethod
     def _quote_safe_cut(cls, text: str, pos: int, punctuations) -> int:
@@ -578,8 +631,8 @@ class TTSProviderBase(ABC):
             return pos
         candidates = [pos] + [
             i
-            for i, ch in enumerate(text)
-            if i > pos and ch in punctuations and not cls._is_numeric_separator(text, i)
+            for i in range(pos + 1, len(text))
+            if cls._is_split_candidate(text, i, punctuations)
         ]
         for candidate in candidates:
             end = candidate + 1
@@ -624,10 +677,8 @@ class TTSProviderBase(ABC):
 
         # 取最早的合法句末作为切分点
         first_punct_pos = -1
-        for i, ch in enumerate(current_text):
-            if ch in punctuations_to_use and not self._is_numeric_separator(
-                current_text, i
-            ):
+        for i in range(len(current_text)):
+            if self._is_split_candidate(current_text, i, punctuations_to_use):
                 first_punct_pos = i
                 break
 

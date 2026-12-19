@@ -427,7 +427,12 @@ class NewsSkill:
                     return f"Источник новостей по умолчанию переключён на {title_ru}."
 
         # 5. Выбор источника для разового запроса ("новости от ТАСС", "новости РБК")
-        chosen_source_key = self.default_source_key
+        # Источник по умолчанию может быть переопределён для устройства в админке.
+        device_default = getattr(conn, "news_source_override", None) if conn is not None else None
+        default_source_key = (
+            device_default if device_default in sources else self.default_source_key
+        )
+        chosen_source_key = default_source_key
         explicit_source = False
         for key in sources:
             if re.search(rf"\b{re.escape(key)}\w*\b", t):
@@ -471,7 +476,11 @@ class NewsSkill:
 
         # 8. Основной источник новостей (встроенные + свои из overlay/админки)
         if chosen_source_key not in sources:
-            chosen_source_key = get_default_source_key()
+            chosen_source_key = (
+                default_source_key
+                if default_source_key in sources
+                else get_default_source_key()
+            )
         source_title, source_url = sources[chosen_source_key]
         page_size = _CUSTOM_COUNTS.get(chosen_source_key)
         try:
