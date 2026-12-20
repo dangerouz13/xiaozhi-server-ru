@@ -51,6 +51,42 @@ _LLM_PROVIDERS = {
     },
 }
 
+_CUSTOM_PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,23}$")
+_MAX_CUSTOM_PROVIDERS = 20
+
+
+def _valid_http_url(value: Any) -> str:
+    s = str(value or "").strip()
+    if s.lower().startswith(("http://", "https://")) and len(s) <= 300:
+        return s
+    return ""
+
+
+def _custom_providers_overlay(overlay: Any) -> dict:
+    """Пользовательские провайдеры из overlay.providers (всё, чего нет в _LLM_PROVIDERS)."""
+    if not isinstance(overlay, dict):
+        return {}
+    providers = overlay.get("providers") if isinstance(overlay.get("providers"), dict) else {}
+    out = {}
+    for prov, over in providers.items():
+        if prov in _LLM_PROVIDERS or not isinstance(over, dict):
+            continue
+        pid = str(prov or "").strip().lower()
+        if not _CUSTOM_PROVIDER_ID_RE.fullmatch(pid):
+            continue
+        url = _valid_http_url(over.get("base_url"))
+        if not url:
+            continue
+        out[pid] = {
+            "title": _clean_str(over.get("title"), 80) or pid,
+            "base_url": url,
+            "api_key": str(over.get("api_key") or "").strip(),
+            "project": _clean_str(over.get("project"), 128),
+            "timeout_sec": over.get("timeout_sec"),
+        }
+    return out
+
+
 MODEL_NAMES = {
     "gemini-3-flash-preview": "Джемини 3 Флэш Превью",
     "gemini-3.5-flash-lite": "Джемини 3.5 Флэш Лайт",
@@ -492,9 +528,28 @@ def _effective_llm_cfg(model_override: Optional[str] = None) -> dict:
         key = str(over.get("api_key") or "").strip()
         if key:
             cfg[meta["key_field"]] = key
-        url = str(over.get("base_url") or "").strip()
+        # мусор/незаполненный URL (например, текст подписи) игнорируем
+        url = _valid_http_url(over.get("base_url"))
         if url:
             cfg[meta["url_field"]] = url
+    custom = {}
+    for pid, meta in _custom_providers_overlay(overlay).items():
+        entry = {"base_url": meta["base_url"], "api_key": meta["api_key"]}
+        if meta.get("project"):
+            entry["project"] = meta["project"]
+        t = meta.get("timeout_sec")
+        if t not in (None, ""):
+            try:
+                tv = float(t)
+                if 1.0 <= tv <= 120.0:
+                    entry["timeout_sec"] = tv
+            except (TypeError, ValueError):
+                pass
+        custom[pid] = entry
+    if custom:
+        cfg["custom_providers"] = custom
+    else:
+        cfg.pop("custom_providers", None)
     return cfg
 
 
@@ -517,15 +572,38 @@ def get_llm_view() -> dict:
         base_key = _pick_base(base, meta["key_field"]) or os.getenv(meta["key_field"].upper(), "")
         overlay_key = str(over.get("api_key") or "").strip()
         eff_key = overlay_key or base_key
+        overlay_url = _valid_http_url(over.get("base_url"))
         providers_out[prov] = {
             "title": meta["title"],
             "key_field": meta["key_field"],
             "url_field": meta["url_field"],
-            "base_url": str(over.get("base_url") or _pick_base(base, meta["url_field"]) or meta["default_url"]),
+            "base_url": overlay_url or _pick_base(base, meta["url_field"]) or meta["default_url"],
             "has_key": bool(eff_key),
             "key_mask": _mask_secret(eff_key),
             "key_source": "site" if overlay_key else ("config" if base_key else "none"),
+            "custom": False,
         }
+    model_names = dict(MODEL_NAMES)
+    for pid, meta in _custom_providers_overlay(overlay).items():
+        eff_key = meta["api_key"]
+        providers_out[pid] = {
+            "title": meta["title"],
+            "key_field": "",
+            "url_field": "",
+            "base_url": meta["base_url"],
+            "has_key": bool(eff_key),
+            "key_mask": _mask_secret(eff_key),
+            "key_source": "site" if eff_key else "none",
+            "custom": True,
+            "project": meta.get("project") or "",
+            "timeout_sec": meta.get("timeout_sec") or "",
+        }
+        # Подсказки моделей для datalist в админке (device override/primary).
+        if pid == "yandex":
+            folder = meta.get("project") or ""
+            if folder:
+                model_names[f"yandex:gpt://{folder}/aliceai-llm"] = "Yandex Alice"
+                model_names[f"yandex:gpt://{folder}/yandexgpt-5.1"] = "YandexGPT 5.1"
     eff = _effective_llm_cfg()
     chain = eff.get("fallback_chain") if isinstance(eff.get("fallback_chain"), list) else []
     return {
@@ -534,7 +612,7 @@ def get_llm_view() -> dict:
         "balancing": str(eff.get("balancing") or "priority"),
         "timeout_sec": float(eff.get("primary_timeout_sec") or 8.0),
         "providers": providers_out,
-        "model_names": MODEL_NAMES,
+        "model_names": model_names,
     }
 
 
@@ -574,10 +652,54 @@ def save_llm_settings(payload: dict) -> Tuple[bool, str]:
                 api_key = str(prev.get("api_key") or "")
             if inc.get("clear_key") is True:
                 api_key = ""
-            base_url = _clean_str(inc.get("base_url"), 300)
+            base_url = _valid_http_url(inc.get("base_url"))
             if not base_url:
-                base_url = str(prev.get("base_url") or "")
+                base_url = _valid_http_url(prev.get("base_url"))
             providers[prov] = {"api_key": api_key, "base_url": base_url}
+        custom_added = 0
+        for prov, inc in incoming.items():
+            if prov in _LLM_PROVIDERS or not isinstance(inc, dict):
+                continue
+            pid = str(prov or "").strip().lower()
+            if not _CUSTOM_PROVIDER_ID_RE.fullmatch(pid):
+                return False, (
+                    f"некорректный id провайдера «{prov}»: "
+                    "2-24 символа, латиница в нижнем регистре, цифры, _ и -"
+                )
+            if custom_added >= _MAX_CUSTOM_PROVIDERS:
+                return False, f"слишком много пользовательских провайдеров (макс. {_MAX_CUSTOM_PROVIDERS})"
+            base_url = _valid_http_url(inc.get("base_url"))
+            if not base_url:
+                return False, f"для провайдера «{pid}» укажите Base URL (http:// или https://)"
+            prev = old.get(pid) if isinstance(old.get(pid), dict) else {}
+            api_key = str(inc.get("api_key") or "").strip()
+            if not api_key:
+                api_key = str(prev.get("api_key") or "")
+            if inc.get("clear_key") is True:
+                api_key = ""
+            timeout_val: Any = ""
+            raw_t = inc.get("timeout_sec")
+            if raw_t not in (None, ""):
+                try:
+                    tv = float(raw_t)
+                    timeout_val = max(1.0, min(120.0, tv))
+                except (TypeError, ValueError):
+                    timeout_val = ""
+            if "project" in inc:
+                project = _clean_str(inc.get("project"), 128)
+            else:
+                project = _clean_str(prev.get("project"), 128)
+            entry = {
+                "title": _clean_str(inc.get("title"), 80) or pid,
+                "api_key": api_key,
+                "base_url": base_url,
+                "timeout_sec": timeout_val,
+                "custom": True,
+            }
+            if project:
+                entry["project"] = project
+            providers[pid] = entry
+            custom_added += 1
         st.setdefault("global", {})["llm"] = {
             "primary_model": primary,
             "fallback_chain": chain,
@@ -682,7 +804,23 @@ def apply_to_connection(conn) -> dict:
     if eff.get("character"):
         addons.append(f"Характер и манера общения: {eff['character']}")
     if addons:
-        conn.config["prompt"] = str(base_prompt).strip() + "\n\n" + "\n".join(addons)
+        # Характер/имя из админки заменяют дефолтную личность из config.yaml
+        # (китайский «小智»): иначе модель (особенно Alice/Yandex) цепляется
+        # за неё и отвечает по-китайски «я小智». Основа — нейтральный
+        # русский помощник + характер из настроек.
+        conn.config["prompt"] = _DEFAULT_BASE_PROMPT + "\n\n" + "\n".join(addons)
+    elif not str(base_prompt).strip():
+        conn.config["prompt"] = _DEFAULT_BASE_PROMPT
+
+    # Язык ответов для prompt_manager.build_enhanced_prompt (agent-base-prompt
+    # подставляет {{language}} из TTS-секции; без этого там «中文»).
+    try:
+        sel_tts = (conn.config.get("selected_module") or {}).get("TTS")
+        tts_cfg = (conn.config.get("TTS") or {}).get(sel_tts) if sel_tts else None
+        if isinstance(tts_cfg, dict):
+            tts_cfg["language"] = "русский"
+    except Exception:
+        pass
 
     # 2) Фраза прощания: instruct LLM при закрытии по тишине + детект закрытия
     phrase = eff.get("farewell_phrase") or ""

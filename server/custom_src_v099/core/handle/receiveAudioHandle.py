@@ -106,6 +106,59 @@ async def startToChat(conn: "ConnectionHandler", text, speaker=None):
     conn.executor.submit(conn.chat, actual_text, depth=0, speaker=speaker)
 
 
+def _speak_farewell_direct(conn: "ConnectionHandler", phrase: str) -> bool:
+    """Произнести настроенную фразу прощания напрямую через TTS, без LLM.
+
+    Так прощание короткое и точное: модель не добавляет лишнего и не
+    «проговаривает» JSON вызова инструмента (handle_exit_intent), который
+    Gemini иногда возвращает текстом вместо tool_calls.
+    """
+    phrase = " ".join(str(phrase or "").split())
+    if not phrase or getattr(conn, "tts", None) is None:
+        return False
+    try:
+        import uuid
+        from core.providers.tts.dto.dto import ContentType, TTSMessageDTO
+        from core.utils.dialogue import Message
+
+        sentence_id = getattr(conn, "sentence_id", None) or str(uuid.uuid4().hex)
+        conn.sentence_id = sentence_id
+        try:
+            conn.dialogue.put(Message(role="assistant", content=phrase))
+        except Exception:
+            pass
+        conn.tts.store_tts_text(sentence_id, phrase)
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sentence_id,
+                sentence_type=SentenceType.FIRST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sentence_id,
+                sentence_type=SentenceType.MIDDLE,
+                content_type=ContentType.TEXT,
+                content_detail=phrase,
+            )
+        )
+        conn.tts.tts_text_queue.put(
+            TTSMessageDTO(
+                sentence_id=sentence_id,
+                sentence_type=SentenceType.LAST,
+                content_type=ContentType.ACTION,
+            )
+        )
+        return True
+    except Exception as exc:
+        try:
+            conn.logger.bind(tag=TAG).warning(f"direct farewell failed: {exc!r}")
+        except Exception:
+            pass
+        return False
+
+
 async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):
     if have_voice:
         conn.last_activity_time = time.time() * 1000
@@ -134,6 +187,18 @@ async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):
             if end_prompt and end_prompt.get("enable", True) is False:
                 conn.logger.bind(tag=TAG).info("结束对话，无需发送结束提示语")
                 await conn.close()
+                return
+            # Настроена конкретная фраза прощания (админка) — произносим её
+            # напрямую через TTS, без LLM: коротко и без утечки JSON tool-call.
+            farewell_phrase = (
+                getattr(conn, "farewell_phrase", None)
+                or (end_prompt.get("phrase") if isinstance(end_prompt, dict) else "")
+                or ""
+            )
+            if farewell_phrase and _speak_farewell_direct(conn, farewell_phrase):
+                conn.logger.bind(tag=TAG).info(
+                    f"Прощание произнесено напрямую: {farewell_phrase}"
+                )
                 return
             prompt = end_prompt.get("prompt")
             if not prompt:

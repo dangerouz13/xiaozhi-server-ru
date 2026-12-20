@@ -44,10 +44,37 @@ RU_SYSTEM_GUARD = (
 
 
 def _sanitize_messages(
-    raw_messages: List[Dict[str, Any]], system_prompt: str
+    raw_messages: List[Dict[str, Any]],
+    system_prompt: str,
+    model_label: str = "",
 ) -> List[Dict[str, Any]]:
-    sys_parts = [p for p in (system_prompt, RU_SYSTEM_GUARD) if p]
-    combined_sys = "\n".join(sys_parts)
+    # Системный промпт приходит в messages из dialogue (там же характер/имя
+    # ассистента из админки). Раньше он отбрасывался, и LLM видел только
+    # RU_SYSTEM_GUARD — настройки роли не действовали. Собираем все
+    # непустые system-сообщения + system_prompt из конфига (если задан).
+    sys_parts: List[str] = []
+    for m in raw_messages or []:
+        if isinstance(m, dict) and m.get("role") == "system":
+            content = m.get("content")
+            if isinstance(content, str):
+                content = content.strip()
+                if content and content not in sys_parts:
+                    sys_parts.append(content)
+    extra = (system_prompt or "").strip()
+    if extra and not sys_parts:
+        sys_parts.append(extra)
+    if RU_SYSTEM_GUARD not in sys_parts:
+        sys_parts.append(RU_SYSTEM_GUARD)
+    if model_label:
+        # Фактическая модель текущей попытки (включая fallback) — чтобы на
+        # вопрос «какая ты модель» отвечала правду, а не из памяти/галлюцинаций.
+        sys_parts.append(
+            "Служебная информация: этот ответ генерирует языковая модель "
+            f"«{model_label}». Если пользователь спрашивает, какая ты модель "
+            "или версия, назови именно её; не выдумывай другие названия и "
+            "не опирайся на прошлые догадки."
+        )
+    combined_sys = "\n\n".join(sys_parts)
     result: List[Dict[str, Any]] = [{"role": "system", "content": combined_sys}]
     pending_tool_ids = set()
 
@@ -106,11 +133,17 @@ class CascadeLLMProvider:
     def __init__(self, config: dict):
         cfg = config if isinstance(config, dict) else {}
         llm_section = cfg.get("LLM") if isinstance(cfg.get("LLM"), dict) else {}
-        llm_cfg = (
-            llm_section.get("CascadeOpenAI")
-            or llm_section.get("OpenAILLM")
-            or {}
-        )
+        if llm_section:
+            llm_cfg = (
+                llm_section.get("CascadeOpenAI")
+                or llm_section.get("OpenAILLM")
+                or {}
+            )
+        else:
+            # modules_initialize/llm.create_instance передаёт секцию провайдера
+            # напрямую (без обёртки config["LLM"][name]) — принимаем и такой вид,
+            # иначе primary/fallback/балансировка/custom_providers терялись.
+            llm_cfg = cfg
         if not isinstance(llm_cfg, dict):
             llm_cfg = {}
 
@@ -156,9 +189,43 @@ class CascadeLLMProvider:
         self._g4f_key = _pick_key("g4f_api_key", "G4F_API_KEY") or "g4f-local"
         self.g4f_timeout_sec = float(llm_cfg.get("g4f_timeout_sec", 25.0))
 
-        self.gemini_client, self.groq_client, self.openai_client, self.g4f_client = (
-            self._new_clients()
-        )
+        # Реестр провайдеров: встроенные + пользовательские из админки
+        # (custom_providers: {id: {base_url, api_key, timeout_sec}}).
+        self._provider_cfgs: Dict[str, dict] = {
+            "gemini": {"key": self._gemini_key, "url": self._gemini_url, "custom": False},
+            "groq": {"key": self._groq_key, "url": self._groq_url, "custom": False},
+            "openai": {"key": self._openai_key, "url": self._openai_url, "custom": False},
+            "g4f": {"key": self._g4f_key, "url": self._g4f_url, "custom": False},
+        }
+        custom_raw = llm_cfg.get("custom_providers")
+        if isinstance(custom_raw, dict):
+            for pid, pc in custom_raw.items():
+                if not isinstance(pc, dict):
+                    continue
+                name = str(pid or "").strip().lower()
+                if not re.fullmatch(r"[a-z][a-z0-9_-]{1,23}", name):
+                    continue
+                if name in self._provider_cfgs:
+                    continue
+                url = str(pc.get("base_url") or "").strip()
+                if not url.lower().startswith(("http://", "https://")):
+                    continue
+                t = pc.get("timeout_sec")
+                timeout = None
+                if t not in (None, ""):
+                    try:
+                        timeout = max(1.0, min(120.0, float(t)))
+                    except (TypeError, ValueError):
+                        timeout = None
+                self._provider_cfgs[name] = {
+                    "key": str(pc.get("api_key") or "").strip(),
+                    "url": url,
+                    "project": str(pc.get("project") or "").strip(),
+                    "custom": True,
+                    "timeout": timeout,
+                }
+
+        self._clients: Dict[str, AsyncOpenAI] = self._new_clients()
 
         self.forced_provider: Optional[str] = None
         self.active_model: str = self.primary_model
@@ -167,65 +234,90 @@ class CascadeLLMProvider:
         self.balancing = str(llm_cfg.get("balancing") or "priority").strip().lower()
         self._rr_counter: int = 0
 
-        loaded = [
-            name
-            for name, client in (
-                ("gemini", self.gemini_client),
-                ("groq", self.groq_client),
-                ("openai", self.openai_client),
-                ("g4f", self.g4f_client),
-            )
-            if client is not None
-        ]
+        loaded = sorted(self._clients.keys())
         logger.bind(tag=TAG).info(
             "CascadeOpenAI: провайдеры с ключами — "
             + (", ".join(loaded) if loaded else "НИ ОДНОГО (cascade не будет работать)")
         )
+        logger.bind(tag=TAG).info(
+            f"CascadeOpenAI: primary={self.primary_model}, "
+            f"chain={self.fallback_chain}, balancing={self.balancing}"
+        )
 
-    def _new_clients(self):
-        """Новый комплект AsyncOpenAI-клиентов (создавать в том loop, где будут вызывать)."""
-        return (
-            AsyncOpenAI(api_key=self._gemini_key, base_url=self._gemini_url)
-            if self._gemini_key
-            else None,
-            AsyncOpenAI(api_key=self._groq_key, base_url=self._groq_url)
-            if self._groq_key
-            else None,
-            AsyncOpenAI(api_key=self._openai_key, base_url=self._openai_url)
-            if self._openai_key
-            else None,
-            AsyncOpenAI(
-                api_key=self._g4f_key,
-                base_url=self._g4f_url,
+    def _make_client(self, name: str) -> Optional[AsyncOpenAI]:
+        cfg = self._provider_cfgs.get(name)
+        if not cfg:
+            return None
+        if name == "g4f":
+            if not cfg.get("url"):
+                return None
+            return AsyncOpenAI(
+                api_key=cfg.get("key") or "g4f-local",
+                base_url=cfg["url"],
                 http_client=_g4f_http_client(),
             )
-            if self._g4f_url
-            else None,
-        )
+        if cfg.get("custom"):
+            url = cfg.get("url")
+            if not url:
+                return None
+            # Локальные OpenAI-совместимые серверы могут работать без ключа,
+            # но клиент OpenAI SDK требует непустую строку.
+            kwargs = {
+                "api_key": cfg.get("key") or "sk-local",
+                "base_url": url,
+            }
+            # Yandex Cloud AI Studio и др. требуют Project/Folder ID
+            # (SDK отправит заголовок OpenAI-Project).
+            project = str(cfg.get("project") or "").strip()
+            if project:
+                kwargs["project"] = project
+            return AsyncOpenAI(**kwargs)
+        if not cfg.get("key"):
+            return None
+        return AsyncOpenAI(api_key=cfg["key"], base_url=cfg.get("url"))
+
+    def _new_clients(self) -> Dict[str, AsyncOpenAI]:
+        """Новый комплект AsyncOpenAI-клиентов (создавать в том loop, где будут вызывать)."""
+        out: Dict[str, AsyncOpenAI] = {}
+        for name in self._provider_cfgs:
+            client = self._make_client(name)
+            if client is not None:
+                out[name] = client
+        return out
+
+    def _provider_timeout(self, provider: str) -> float:
+        if provider == "g4f":
+            return self.g4f_timeout_sec
+        cfg = self._provider_cfgs.get(provider) or {}
+        t = cfg.get("timeout")
+        try:
+            return float(t) if t else 8.0
+        except (TypeError, ValueError):
+            return 8.0
 
     @property
     def api_key(self) -> str:
         # Внешний код (mem_local_short и др.) читает .api_key и передаёт его
         # в check_model_key, который делает `"你" in modelKey` и падает на None.
-        return self._gemini_key or self._groq_key or self._openai_key or ""
+        key = self._gemini_key or self._groq_key or self._openai_key or ""
+        if key:
+            return key
+        for name, cfg in self._provider_cfgs.items():
+            if cfg.get("custom") or name == "g4f":
+                if cfg.get("key"):
+                    return str(cfg["key"])
+        return ""
 
     def _split_provider(self, model_spec: str) -> Tuple[str, str]:
-        if model_spec.startswith("groq:"):
-            return "groq", model_spec.split(":", 1)[1]
-        if model_spec.startswith("openai:"):
-            return "openai", model_spec.split(":", 1)[1]
-        if model_spec.startswith("g4f:"):
-            return "g4f", model_spec.split(":", 1)[1]
+        if ":" in model_spec:
+            prefix, rest = model_spec.split(":", 1)
+            prov = prefix.strip().lower()
+            if prov in self._provider_cfgs:
+                return prov, rest.strip()
         return "gemini", model_spec
 
     def _client_for(self, provider: str):
-        if provider == "groq":
-            return self.groq_client
-        if provider == "openai":
-            return self.openai_client
-        if provider == "g4f":
-            return self.g4f_client
-        return self.gemini_client
+        return self._clients.get(provider)
 
     def _available(self, specs: List[str]) -> List[str]:
         """Оставляет только модели тех провайдеров, у которых есть клиент с ключом."""
@@ -236,10 +328,23 @@ class CascadeLLMProvider:
                 out.append(spec)
         return out
 
+    def _model_label(self, spec: str) -> str:
+        provider, model_name = self._split_provider(spec)
+        human = RU_MODEL_NAMES.get(spec)
+        if not human:
+            if provider == "yandex":
+                low = model_name.lower()
+                if "alice" in low:
+                    human = "Yandex Alice"
+                elif "yandexgpt" in low:
+                    tail = model_name.rsplit("/", 1)[-1]
+                    human = "YandexGPT " + tail.replace("yandexgpt-", "")
+        return f"{human} ({spec})" if human else spec
+
     def _ensure_russian_messages(
-        self, messages: List[Dict[str, Any]]
+        self, messages: List[Dict[str, Any]], model_label: str = ""
     ) -> List[Dict[str, Any]]:
-        return _sanitize_messages(messages, self.system_prompt)
+        return _sanitize_messages(messages, self.system_prompt, model_label)
 
     def _build_kwargs(
         self,
@@ -247,10 +352,12 @@ class CascadeLLMProvider:
         model_name: str,
         messages: List[Dict[str, Any]],
         max_tokens: int = 512,
+        model_spec: str = "",
     ) -> dict:
+        label = self._model_label(model_spec or model_name)
         kwargs = {
             "model": model_name,
-            "messages": self._ensure_russian_messages(messages),
+            "messages": self._ensure_russian_messages(messages, label),
             "max_tokens": max_tokens,
             "temperature": 0.6,
         }
@@ -269,7 +376,9 @@ class CascadeLLMProvider:
         if client is None:
             raise RuntimeError(f"Клиент для провайдера {provider} не настроен")
 
-        kwargs = self._build_kwargs(provider, model_name, messages)
+        kwargs = self._build_kwargs(
+            provider, model_name, messages, model_spec=model_spec
+        )
         use_no_thinking = (
             provider == "gemini"
             and self.disable_thinking
@@ -305,9 +414,11 @@ class CascadeLLMProvider:
 
         if "какая сейчас модель" in norm or "какая модель активна" in norm:
             t0 = time.perf_counter()
+            active_prov = self._split_provider(self.active_model)[0]
+            active_cfg = self._provider_cfgs.get(active_prov) or {}
             ping_timeout = (
-                self.g4f_timeout_sec
-                if self._split_provider(self.active_model)[0] == "g4f"
+                self._provider_timeout(active_prov)
+                if active_prov == "g4f" or active_cfg.get("timeout")
                 else 6.0
             )
             try:
@@ -410,23 +521,30 @@ class CascadeLLMProvider:
         last_err = None
         for idx, spec in enumerate(candidates):
             provider, _ = self._split_provider(spec)
-            per_call_timeout = (
-                self.timeout_sec
-                if (
-                    idx == 0
-                    and spec == self.primary_model
-                    and self.forced_provider is None
-                )
-                # g4f отвечает медленно (10-30 c), 8-секундный корсет его всегда
-                # убивал бы — для него отдельный (настраиваемый) таймаут.
-                else (self.g4f_timeout_sec if provider == "g4f" else 8.0)
+            is_custom = bool(
+                (self._provider_cfgs.get(provider) or {}).get("custom")
             )
+            if (
+                idx == 0
+                and spec == self.primary_model
+                and self.forced_provider is None
+            ):
+                per_call_timeout = self.timeout_sec
+                if provider == "g4f" or is_custom:
+                    per_call_timeout = max(
+                        per_call_timeout, self._provider_timeout(provider)
+                    )
+            else:
+                # g4f отвечает медленно (10-30 c), 8-секундный корсет его всегда
+                # убивал бы — для него и пользовательских провайдеров свой таймаут.
+                per_call_timeout = self._provider_timeout(provider)
             try:
                 content = await self._call_single(
                     spec, messages, timeout=per_call_timeout
                 )
                 if content:
                     self.active_model = spec
+                    logger.bind(tag=TAG).info(f"Cascade model used: {spec}")
                     return content
             except Exception as exc:
                 last_err = exc
@@ -465,40 +583,22 @@ class CascadeLLMProvider:
             # основном loop, нельзя переиспользовать в свежем loop потока
             # (иначе после close() остаются сокеты на закрытом loop и GC
             # кидает RuntimeError('Event loop is closed') в aclose).
-            gem_client, grq_client, oai_client, gfour_client = self._new_clients()
-            orig_gem, orig_grq, orig_oai, orig_g4f = (
-                self.gemini_client,
-                self.groq_client,
-                self.openai_client,
-                self.g4f_client,
-            )
-            self.gemini_client, self.groq_client, self.openai_client, self.g4f_client = (
-                gem_client,
-                grq_client,
-                oai_client,
-                gfour_client,
-            )
+            fresh = self._new_clients()
+            orig = self._clients
+            self._clients = fresh
             try:
                 return loop.run_until_complete(
                     self.generate_response(messages, last_user_text)
                 )
             finally:
                 try:
-                    cleanup_coros = []
-                    for client in (gem_client, grq_client, oai_client, gfour_client):
-                        if client is not None:
-                            cleanup_coros.append(client.close())
+                    cleanup_coros = [c.close() for c in fresh.values()]
                     if cleanup_coros:
                         loop.run_until_complete(
                             asyncio.gather(*cleanup_coros, return_exceptions=True)
                         )
                 finally:
-                    (
-                        self.gemini_client,
-                        self.groq_client,
-                        self.openai_client,
-                        self.g4f_client,
-                    ) = orig_gem, orig_grq, orig_oai, orig_g4f
+                    self._clients = orig
                     asyncio.set_event_loop(None)
                     loop.close()
 
@@ -576,6 +676,7 @@ class CascadeLLMProvider:
                             raise
                     text = (resp.choices[0].message.content or "").strip()
                     if text:
+                        logger.bind(tag=TAG).info(f"Cascade(no-stream) model used: {spec}")
                         return text
                     # Пустой ответ (например, reasoning-модель потратила весь
                     # max_tokens) — считаем неудачей и пробуем следующую модель.
@@ -598,34 +699,19 @@ class CascadeLLMProvider:
             # к основному loop, использовать их здесь нельзя (см.
             # response_with_functions). Закрываем до loop.close().
             temp = self._new_clients()
-            orig = (
-                self.gemini_client,
-                self.groq_client,
-                self.openai_client,
-                self.g4f_client,
-            )
-            (
-                self.gemini_client,
-                self.groq_client,
-                self.openai_client,
-                self.g4f_client,
-            ) = temp
+            orig = self._clients
+            self._clients = temp
             try:
                 return loop.run_until_complete(_go())
             finally:
                 try:
-                    closes = [c.close() for c in temp if c is not None]
+                    closes = [c.close() for c in temp.values()]
                     if closes:
                         loop.run_until_complete(
                             asyncio.gather(*closes, return_exceptions=True)
                         )
                 finally:
-                    (
-                        self.gemini_client,
-                        self.groq_client,
-                        self.openai_client,
-                        self.g4f_client,
-                    ) = orig
+                    self._clients = orig
                     asyncio.set_event_loop(None)
                     loop.close()
 

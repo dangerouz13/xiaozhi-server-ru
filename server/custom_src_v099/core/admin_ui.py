@@ -151,6 +151,18 @@ th{color:#8a919e;font-weight:500}
     <div class="card">
       <h2>API-ключи провайдеров</h2>
       <div id="llm_providers"></div>
+      <h2 style="margin-top:16px">Пользовательские провайдеры</h2>
+      <p class="hint">Любой OpenAI-совместимый API (OpenRouter, DeepSeek, Yandex AI Studio, локальный Ollama/vLLM и т.п.). Модель указывается с префиксом id: <span class="mono">myapi:имя-модели</span>, например <span class="mono">myapi:gpt-4o-mini</span>. Для Yandex Cloud: Base URL <span class="mono">https://ai.api.cloud.yandex.net/v1</span>, Project = Folder ID, модель <span class="mono">yandex:gpt://&lt;folder_id&gt;/yandexgpt-5.1</span>. Для локальных серверов без авторизации ключ можно оставить пустым.</p>
+      <div id="llm_custom"></div>
+      <div class="row">
+        <div><label>ID провайдера (латиница, цифры, _ и -)</label><input id="cp_id" placeholder="myapi"></div>
+        <div><label>Название (необязательно)</label><input id="cp_title" placeholder="My API"></div>
+        <div><label>Base URL</label><input id="cp_url" placeholder="https://api.example.com/v1"></div>
+        <div><label>API-ключ</label><input id="cp_key" type="password" autocomplete="off"></div>
+        <div><label>Project / Folder ID (необязательно)</label><input id="cp_project" placeholder="для Yandex Cloud"></div>
+        <div><label>Таймаут, сек (необязательно)</label><input id="cp_timeout" type="number" min="1" max="120" step="0.5"></div>
+      </div>
+      <div class="actions"><button class="primary" onclick="addCustomProvider()">Добавить провайдера</button></div>
       <div class="actions"><button class="primary" onclick="saveLlm()">Сохранить LLM</button></div>
       <p class="hint">Ключи хранятся в data/site_settings.json (не в публичном git), в ответах API показываются только маски.</p>
     </div>
@@ -351,6 +363,41 @@ function addNewsSource(){
   newsPost(body);
   n_name.value=''; n_url.value=''; n_count.value='';
 }
+var CUSTOM_PROVS = [];
+function renderCustomBoxes(){
+  var box=document.getElementById('llm_custom'); box.innerHTML='';
+  CUSTOM_PROVS.forEach(function(p, idx){
+    var div=document.createElement('div');
+    div.style.cssText='padding:10px 0;border-bottom:1px solid #262c36';
+    var ph = p.has_key ? ('сохранён ' + p.key_mask + ' — оставьте пустым, чтобы не менять') : 'ключ не задан';
+    div.innerHTML='<h2>'+esc(p.title||p.id)+' <span class="badge">'+esc(p.id)+':модель</span></h2>'+
+      '<div class="row"><div><label>Название</label><input id="cn_'+idx+'" value="'+esc(p.title||'')+'"></div>'+
+      '<div><label>API-ключ</label><input id="ck_'+idx+'" type="password" autocomplete="off" placeholder="'+esc(ph)+'"></div>'+
+      '<div><label>Base URL</label><input id="cu_'+idx+'" value="'+esc(p.base_url||'')+'"></div>'+
+      '<div><label>Project / Folder ID</label><input id="cproj_'+idx+'" value="'+esc(p.project||'')+'"></div>'+
+      '<div><label>Таймаут, сек</label><input id="ct_'+idx+'" type="number" min="1" max="120" step="0.5" value="'+esc(p.timeout_sec||'')+'"></div></div>'+
+      '<div class="actions"><button class="opt" onclick="delCustomProvider('+idx+')">Удалить провайдера</button></div>';
+    box.appendChild(div);
+  });
+}
+function addCustomProvider(){
+  var id=(cp_id.value||'').trim().toLowerCase();
+  var url=(cp_url.value||'').trim();
+  if(!/^[a-z][a-z0-9_-]{1,23}$/.test(id)){ toast('ID провайдера: 2-24 символа, латиница в нижнем регистре, цифры, _ и -', true); return; }
+  if(CUSTOM_PROVS.some(function(p){return p.id===id;})){ toast('Провайдер с таким ID уже есть', true); return; }
+  if(!/^https?:\\/\\//i.test(url)){ toast('Base URL должен начинаться с http:// или https://', true); return; }
+  CUSTOM_PROVS.push({id:id, title:(cp_title.value||'').trim(), base_url:url, project:(cp_project.value||'').trim(), has_key:!!cp_key.value, key_mask:'', timeout_sec:cp_timeout.value});
+  // ключ из формы сохраняем в скрытом поле, чтобы не потерять до нажатия «Сохранить LLM»
+  CUSTOM_PROVS[CUSTOM_PROVS.length-1]._new_key=cp_key.value||'';
+  cp_id.value=''; cp_title.value=''; cp_url.value=''; cp_key.value=''; cp_project.value=''; cp_timeout.value='';
+  renderCustomBoxes();
+  var el=document.getElementById('ck_'+(CUSTOM_PROVS.length-1));
+  if(el) el.value=CUSTOM_PROVS[CUSTOM_PROVS.length-1]._new_key;
+}
+function delCustomProvider(idx){
+  CUSTOM_PROVS.splice(idx,1);
+  renderCustomBoxes();
+}
 function renderLlm(){
   var l=DATA.llm||{};
   llm_primary.value=l.primary_model||'';
@@ -358,8 +405,13 @@ function renderLlm(){
   llm_timeout.value=l.timeout_sec||8;
   llm_chain.value=(l.fallback_chain||[]).join('\\n');
   var box=document.getElementById('llm_providers'); box.innerHTML='';
+  CUSTOM_PROVS=[];
   Object.keys(l.providers||{}).forEach(function(prov){
     var p=l.providers[prov];
+    if(p.custom===true){
+      CUSTOM_PROVS.push({id:prov, title:p.title||prov, base_url:p.base_url||'', project:p.project||'', has_key:!!p.has_key, key_mask:p.key_mask||'', timeout_sec:p.timeout_sec||'', _new_key:''});
+      return;
+    }
     var div=document.createElement('div');
     div.style.cssText='padding:10px 0;border-bottom:1px solid #262c36';
     var ph = p.has_key ? ('сохранён ' + p.key_mask + ' — оставьте пустым, чтобы не менять') : 'ключ не задан';
@@ -368,12 +420,23 @@ function renderLlm(){
       '<div><label>Base URL</label><input id="u_'+prov+'" value="'+esc(p.base_url||'')+'"></div></div>';
     box.appendChild(div);
   });
+  renderCustomBoxes();
 }
 async function saveLlm(){
   var providers={};
   Object.keys((DATA.llm||{}).providers||{}).forEach(function(prov){
+    var p=(DATA.llm.providers||{})[prov]||{};
+    if(p.custom===true) return;
     var keyEl=document.getElementById('k_'+prov); var urlEl=document.getElementById('u_'+prov);
     providers[prov]={api_key:keyEl?keyEl.value:'', base_url:urlEl?urlEl.value:''};
+  });
+  CUSTOM_PROVS.forEach(function(p, idx){
+    var kEl=document.getElementById('ck_'+idx); var uEl=document.getElementById('cu_'+idx);
+    var nEl=document.getElementById('cn_'+idx); var tEl=document.getElementById('ct_'+idx);
+    var prEl=document.getElementById('cproj_'+idx);
+    providers[p.id]={api_key:((kEl&&kEl.value.trim())?kEl.value:(p._new_key||'')), base_url:uEl?uEl.value:(p.base_url||''),
+      project:prEl?prEl.value.trim():(p.project||''),
+      title:nEl?nEl.value:(p.title||''), timeout_sec:tEl?tEl.value:'', custom:true};
   });
   try{
     await api('/admin/api/llm',{method:'POST', body:JSON.stringify({
