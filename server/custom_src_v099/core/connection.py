@@ -1,6 +1,7 @@
 import os
 import sys
 import copy
+import html
 import json
 import re
 import uuid
@@ -55,6 +56,65 @@ PENDING_AUDIO_MAX_BYTES = 15 * 32000
 
 # ASR 未能加载时下发给设备的提示
 ASR_UNAVAILABLE_NOTICE = "语音识别暂不可用，请查看服务端日志"
+
+# [custom] 文本工具调用格式兼容（qwen/groq 等模型不返回 OpenAI tool_calls JSON，
+# 而是输出类似 XML 的文本）：
+#   <tool_call>
+#   <function=web_search>
+#   <parameter=queries>
+#   ["цена квадратного метра жилья Краснодар 2026", "..."]
+#   </parameter>
+#   </function>
+#   </tool_call>
+# 也兼容 <function name="..."> / <parameter name="..."> 和多个 <tool_call> 块。
+_TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_FUNCTION_OPEN_RE = re.compile(
+    r"<function\s*(?:=\s*([^>\s]+)|\s+name\s*=\s*[\"']([^\"']+)[\"'])\s*>",
+    re.DOTALL,
+)
+_PARAMETER_RE = re.compile(
+    r"<parameter\s*(?:=\s*([^>\s]+)|\s+name\s*=\s*[\"']([^\"']+)[\"'])\s*>(.*?)</parameter>",
+    re.DOTALL,
+)
+
+
+def _parse_text_tool_calls(text):
+    """解析文本形式的工具调用，返回 [{"name": str, "arguments": dict}]。"""
+    if not text or "<tool_call>" not in text:
+        return []
+    blocks = _TOOL_CALL_RE.findall(text)
+    if not blocks:
+        # 块未闭合（流式被截断）时按从 <tool_call> 到末尾解析
+        start = text.find("<tool_call>")
+        blocks = [text[start + len("<tool_call>"):]]
+    calls = []
+    for block in blocks:
+        fm = _FUNCTION_OPEN_RE.search(block)
+        if not fm:
+            # 兼容 <function>name</function>
+            fm2 = re.search(r"<function>\s*([^<\s]+)\s*</function>", block, re.DOTALL)
+            if not fm2:
+                continue
+            name = fm2.group(1).strip()
+            body = block[fm2.end():]
+        else:
+            name = (fm.group(1) or fm.group(2) or "").strip()
+            body = block[fm.end():]
+        if not name:
+            continue
+        arguments = {}
+        for pm in _PARAMETER_RE.finditer(body):
+            key = (pm.group(1) or pm.group(2) or "").strip()
+            if not key:
+                continue
+            raw = html.unescape(pm.group(3)).strip()
+            try:
+                arguments[key] = json.loads(raw)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                arguments[key] = raw
+        calls.append({"name": name, "arguments": arguments})
+    return calls
+
 
 auto_import_modules("plugins_func.functions")
 
@@ -1338,7 +1398,7 @@ class ConnectionHandler:
                     if content is not None and len(content) > 0:
                         content_arguments += content
 
-                    if not tool_call_flag and content_arguments.startswith("<tool_call>"):
+                    if not tool_call_flag and content_arguments.lstrip().startswith("<tool_call>"):
                         # print("content_arguments", content_arguments)
                         tool_call_flag = True
 
@@ -1416,26 +1476,45 @@ class ConnectionHandler:
             bHasError = False
             # 处理基于文本的工具调用格式
             if len(tool_calls_list) == 0 and content_arguments:
-                a = extract_json_from_string(content_arguments)
-                if a is not None:
-                    try:
-                        content_arguments_json = json.loads(a)
+                parsed_ok = False
+                # [custom] 先尝试 <tool_call><function=...><parameter=...> 文本格式
+                # （qwen/groq 等模型不返回标准 OpenAI tool_calls）。
+                if content_arguments.lstrip().startswith("<tool_call>"):
+                    for text_call in _parse_text_tool_calls(content_arguments):
                         tool_calls_list.append(
                             {
                                 "id": str(uuid.uuid4().hex),
-                                "name": content_arguments_json["name"],
+                                "name": text_call["name"],
                                 "arguments": json.dumps(
-                                    content_arguments_json["arguments"],
+                                    text_call.get("arguments", {}),
                                     ensure_ascii=False,
                                 ),
                             }
                         )
-                    except Exception as e:
+                    parsed_ok = len(tool_calls_list) > 0
+                a = None
+                if not parsed_ok:
+                    a = extract_json_from_string(content_arguments)
+                    if a is not None:
+                        try:
+                            content_arguments_json = json.loads(a)
+                            tool_calls_list.append(
+                                {
+                                    "id": str(uuid.uuid4().hex),
+                                    "name": content_arguments_json["name"],
+                                    "arguments": json.dumps(
+                                        content_arguments_json["arguments"],
+                                        ensure_ascii=False,
+                                    ),
+                                }
+                            )
+                            parsed_ok = True
+                        except Exception as e:
+                            bHasError = True
+                            response_message.append(a)
+                    else:
                         bHasError = True
-                        response_message.append(a)
-                else:
-                    bHasError = True
-                    response_message.append(content_arguments)
+                        response_message.append(content_arguments)
                 if bHasError:
                     self.logger.bind(tag=TAG).error(
                         f"function call error: {content_arguments}"

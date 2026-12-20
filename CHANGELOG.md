@@ -2,6 +2,14 @@
 
 ## 2026-12-20
 
+### Парсер текстовых tool_call (qwen/groq)
+- `connection.py`: если модель возвращает `tool_calls` не в OpenAI-формате, а текстом вида
+  `<tool_call><function=web_search><parameter=queries>["...", "..."]</parameter></function></tool_call>`,
+  сервер теперь разбирает такой вызов (`_parse_text_tool_calls`) и выполняет инструмент как обычно.
+  Поддерживаются несколько блоков `<tool_call>`, варианты `<function name="...">` / `<parameter name="...">`,
+  JSON-значения (массивы/объекты/числа) и обычный текст, HTML-сущности, незакрытый блок.
+- Раньше такой ответ давал `function call error: <tool_call>...` и пустой TTS (`Sending first audio segment: None`).
+
 ### Пользовательские LLM-провайдеры и Yandex Cloud AI Studio
 **Что добавлено**
 - В `/admin` → LLM появился раздел «Пользовательские провайдеры»: можно подключить любой OpenAI-совместимый API (ID, название, Base URL, API-ключ, таймаут, Project / Folder ID) и использовать его модели с префиксом `id:имя-модели` в primary/fallback-цепочке.
