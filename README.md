@@ -17,7 +17,8 @@ xiaozhi-esp32-server:ru-backup (Docker, сеть xiaozhi-net)
    ├── ASR  → локальный Vosk-сервер :8091 (хост) + voiceprint-идентификация говорящего
    ├── VAD  → Silero (базовый образ)
     ├── LLM  → openai.py: каскад Gemini → Groq → OpenAI с балансировщиком (через SOCKS5-прокси)
-   ├── TTS  → tera-tts :8092 (TeraTTS + Silero-Stress + Studio EQ)
+   ├── TTS  → tera-tts :8092 (Silero v5_5_ru, 5 голосов, Studio EQ) + кэш tts_cache
+   ├── HTTP :8003 → /admin (настройки), /news/*, /music/* (локальная музыка), OTA
    └── fast_skills_bridge.py → быстрые скиллы ДО обращения к LLM:
          radio → wave → story → music → weather → news
 ```
@@ -34,15 +35,17 @@ xiaozhi-esp32-server:ru-backup (Docker, сеть xiaozhi-net)
 
 | Путь | Назначение |
 |---|---|
-| `server/Dockerfile` | Образ сервера поверх `ghcr.io/xinnan-tech/xiaozhi-esp32-server:server_latest`: доп. пакеты (`yt-dlp`, `yandex-music`, `socksio`), копирование своего кода, применение `patch_*.py`, `TZ=Europe/Moscow`, SOCKS5-прокси для внешних API |
-| `server/custom_src/core/connection.py` | Мост быстрых скиллов — выгружается в контейнер как `core/fast_skills_bridge.py`; роутинг фраз, инициализация скиллов, громкость, swallow-флаги |
-| `server/custom_src/core/skills/` | Скиллы: `music.py`, `wave.py`, `story.py`, `radio.py`, `weather.py`, `news.py` |
-| `server/custom_src/core/providers/` | `llm/openai/openai.py` (LLM-каскад с фолбэком и голосовым управлением моделями), `asr/local_http.py` (клиент локального ASR), `tts/tera_http.py` (WAV-склейка длинных фрагментов), `tts/ru_normalizer.py` (произносимая нормализация чисел/аббревиатур) |
-| `server/custom_src/patch_*.py` | Идемпотентные патчи базового образа: `connection` (хук моста в чат), `listen_handler` (swallow listen-start во время проигрывания), `receive_audio` (нет закрытия соединения по тишине), `send_audio` (swallow TTS-stop во время проигрывания), `ota_timezone`, `logger`, `tts_null_check`, `tts_url`, `ensure_tts_fallback` |
+| `server/Dockerfile` | Образ сервера поверх `ghcr.io/xinnan-tech/xiaozhi-esp32-server:server_0.9.9`: доп. пакеты (`yt-dlp`, `yandex-music`, `socksio`), копирование `custom_src_v099` (включая `tts_cache.py`, `site_settings.py`, `admin_ui.py`) и `patch_*.py`, `TZ=Europe/Moscow`, прокси через build-arg `XZ_HTTP_PROXY` |
+| `server/custom_src_v099/core/connection.py` | Мост быстрых скиллов (`fast_skills_bridge.py`); роутинг фраз, инициализация скиллов, громкость, swallow-флаги, takeover «зомби»-воркеров, guard таймаута при игре скиллов |
+| `server/custom_src_v099/core/skills/` | Скиллы: `music.py`, `wave.py`, `story.py`, `radio.py`, `weather.py`, `news.py`, `local_music.py` (локальная Волна/Музыка на устройстве), `music_catalog.py` |
+| `server/custom_src_v099/core/providers/` | `llm/openai/openai.py` (LLM-каскад, балансировщик, пользовательские провайдеры вроде Yandex Cloud), `asr/local_http.py` (клиент локального ASR), `tts/tera_http.py` (клиент tera-tts, сегментация длинных фраз), `tts/ru_normalizer.py` (произносимая нормализация чисел/аббревиатур) |
+| `server/custom_src_v099/core/site_settings.py`, `admin_ui.py`, `http_server.py` | Веб-админка `/admin`, настройки в `data/site_settings.json` (глобальные и per-MAC), голос TTS, preview-эндпоинт, HTTP API `/news/*` и `/music/*` |
+| `server/custom_src_v099/core/tts_cache.py` | Дисковый кэш TTS в `data/tts_cache`: превью голосов (`previews/*.mp3`) и готовый WAV прощания (`farewell/*.wav`), ключ = голос+текст+версия, single-flight и атомарная запись |
+| `server/custom_src_v099/patch_*.py` | Идемпотентные патчи базового образа: `connection` (хук моста в чат), `listen_handler` (fast skills в `listen/detect`), `send_audio`, `ota_timezone`, `logger`, `tts_url` |
 | `server/data/.config.yaml.example` | Шаблон конфигурации (модули VAD/ASR/LLM/TTS, плейсхолдеры ключей). Копируется в `server/data/.config.yaml`, который в `.gitignore` и в репозиторий не попадает |
-| `tts/server.py` | HTTP-сервер TeraTTS: `/tts` и `/voices`, чанкование текста (≤180 симв.), простановка ударений Silero-Stress, студийная FFmpeg-цепочка (highpass → EQ → компрессор → loudnorm), вывод 48 kHz WAV, фикс 500-ки на безбуквенных чанках |
+| `tts/server.py` + `tts/Dockerfile` | HTTP-сервер TTS на Silero `v5_5_ru` (`torch.package`, модель `v5_5_ru.pt` в overlay-образе): `/tts` и `/voices`, 5 голосов (`aidar`, `baya`, `kseniya`, `xenia`, `eugene`), ударения `silero-stress`, Studio EQ; чанки ≤180 симв., `torch.set_num_threads`, синтез под `_synth_lock` |
 | `local-asr/app.py` | ASR на Vosk (`vosk-model-small-ru-0.22`) + голоспринт на `resemblyzer`: `/transcribe` возвращает `{text, speaker}` — распознаёт, КТО говорит (по образцам из `voices/*.wav`, порог схожести 0.72) |
-| `rebuild.sh` | Пересборка стека: TTS (base+overlay) пропускается, если `tera-tts` работает исправно (`FORCE_TTS=1` — форс), сборка `xiaozhi-esp32-server:latest` с rollback-тегом `ru-prev`, пересоздание контейнеров, health-check (голоса TTS, OTA, контрольный синтез) |
+| `rebuild.sh` | Пересборка стека: TTS (base+overlay) пропускается, если `tera-tts` работает исправно (`FORCE_TTS=1` — форс; обязателен при правках `tts/`), сборка `xiaozhi-esp32-server:latest` с rollback-тегом `ru-prev`, пересоздание контейнеров, health-check (голоса TTS, OTA, контрольный синтез) |
 
 ## Голосовые возможности
 
@@ -101,6 +104,62 @@ Groq как фолбэк; ответы озвучиваются TeraTTS с ра�
 и возвращает имя человека в `speaker` — LLM может обращаться к пользователю
 по имени (неопознанный — «Гость»).
 
+### TTS v5_5_ru: голоса, превью и кэш прощания
+
+- **Модель:** Silero `v5_5_ru` (48 кГц) вместо `v4_ru`; модель ставится в
+  overlay-образ `tera-tts` из `models.silero.ai` и грузится с JIT-прогревом.
+- **Голоса:** `aidar`, `baya`, `kseniya` (по умолчанию), `xenia`, `eugene`.
+  В админке голос выбирается для каждого устройства отдельно (`voice` в
+  per-MAC настройках) и передаётся в TTS как `speaker`.
+- **Превью голосов:** `POST /admin/api/tts/preview` (`{"voice":"kseniya"}`)
+  отдаёт MP3. Файлы кэшируются в `data/tts_cache/previews/`, при старте
+  сервера фоновый prewarm генерирует все 5 голосов (≈40–50 с на холодную
+  модель), админка дополнительно предзагружает их в браузер (Blob-кэш) —
+  повторное прослушивание мгновенное.
+- **Прощание:** фраза из настроек устройства озвучивается готовым WAV из
+  `data/tts_cache/farewell/`; при смене фразы или голоса ключ меняется и
+  файл перегенерируется автоматически (фоновая предгенерация при
+  подключении устройства). Отправка идёт стандартным потоком `tts start →
+  аудиопакеты → stop`, поэтому устройство сразу переходит в Speaking.
+- **Скорость синтеза:** `torch.set_num_threads(min(8, cpu))`, запросы `/tts`
+  сериализованы `_synth_lock` (не блокируют `/voices` и health-check),
+  длинные тексты режутся по предложениям → запятым/тире → словам (лимит
+  180 символов на чанк).
+
+### Веб-админка `/admin`
+
+`http://<сервер>:8003/admin` — настройки на живом сервере без перезапуска:
+
+- вход по логину/паролю (`admin` / `admin` по умолчанию либо
+  `web_admin.login/password` в `.config.yaml` / `XZ_ADMIN_LOGIN/PASSWORD`),
+  сессия в HttpOnly-cookie;
+- **Устройства по MAC:** имя, характер/системный промпт, голос TTS с
+  прослушиванием, фраза прощания, источник новостей, отдельные ключи и
+  выбор LLM-провайдера;
+- **LLM:** API-ключи Gemini/Groq/OpenAI/g4f, primary-модель, fallback-цепочка,
+  таймауты, балансировка `priority`/`round_robin`, пользовательские
+  OpenAI-совместимые провайдеры (например Yandex Cloud AI Studio с
+  `Project / Folder ID`);
+- **Новости:** выбор источника по умолчанию, свои RSS (см. ниже);
+- настройки хранятся в `data/site_settings.json` (volume, переживают
+  пересборку), секреты в API-ответах маскируются.
+
+### Локальная музыка на устройстве
+
+Скиллы «Моя волна» и «Музыка» умеют играть прямо на ESP32 через
+`RadioPlayer` (без потокового WebSocket-аудио):
+
+- `GET /music/categories`, `GET /music/tracks?section=...` — каталог и треки
+  (требуют `X-Key` = `Client-Id`/`Device-Id` зарегистрированного устройства);
+- `GET /music/stream/{token}` — прокси потока Яндекса (минимальный mp3-битрейт
+  для стабильного декодера);
+- `GET /music/cover?title=...` — обложка через iTunes Search с фолбэком на
+  Deezer (plain HTTP для устройства, чтобы не тратить heap на TLS), в ответе
+  также `album`;
+- голосовые команды (`включи мою волну`, `включи <запрос>`, `пропусти`,
+  `не нравится`, `лайк`, `стоп`) доходят до локального плеера через
+  MCP-инструменты устройства (`self_local_music_*`).
+
 ## Технические особенности
 
 - **Контракт пейсинга аудио**: ритм 60 ms/кадр принадлежит
@@ -118,6 +177,31 @@ Groq как фолбэк; ответы озвучиваются TeraTTS с ра�
 - **48 kHz → 16 kHz**: TeraTTS отдаёт WAV 48 kHz, сервер ресемплит и кодирует
   в opus-кадры для устройства.
 - **NNPACK-варнинги** на CPU без AVX (QEMU) безвредны, подавлять не нужно.
+
+## Переход на новый сервер (обновление существующей установки)
+
+Если раньше стояла версия с TeraTTS `v4_ru` и без админки:
+
+1. Обновите код репозитория (`git pull`) и проверьте `server/data/.config.yaml`
+   (живые ключи и `server.data/.config.yaml` в git не хранятся).
+2. Пересоберите стек с обязательным обновлением TTS — правки в `tts/` при
+   живом контейнере `tera-tts` иначе пропускаются:
+   ```bash
+   sudo FORCE_TTS=1 bash rebuild.sh
+   ```
+   Overlay соберёт `v5_5_ru.pt` (нужен доступ к `models.silero.ai` с хоста или
+   прокси сборки); `rebuild.sh` сохранит `:ru-prev` для отката.
+3. Каталог `server/data` (включая `site_settings.json` и `tts_cache/`)
+   сохраняется на volume; после старта сервер сам создаст и прогреет превью
+   голосов и WAV прощания. Холодный старт TTS занимает ~30–60 с — дайте
+   `tera-tts` подняться до тестов.
+4. Откройте `http://<сервер>:8003/admin`, войдите (`admin`/`admin` или из
+   `web_admin` / `XZ_ADMIN_*`), смените пароль, выберите голос TTS для
+   устройства (по умолчанию `kseniya`) и при желании поправьте фразу прощания.
+5. Для локальной музыки на устройстве обновите прошивку из
+   [dangerouz13/xiaozhi_custom_lcd](https://github.com/dangerouz13/xiaozhi_custom_lcd)
+   (Волна/Музыка через `RadioPlayer` и MCP-команды) — старые прошивки
+   продолжают работать через потоковое аудио сервера.
 
 ## Развёртывание
 
@@ -263,6 +347,26 @@ curl -s -X POST http://<сервер>:8003/news/sources -H 'Content-Type: applic
   яндекс-токен, пароль сервера).
 
 ## Список изменений
+
+### 2026-12-21
+
+- **TTS переведён на Silero `v5_5_ru`** (`tts/server.py`, `tts/Dockerfile`):
+  пять голосов (`aidar`, `baya`, `kseniya`, `xenia`, `eugene`), выбор голоса
+  per-устройство в админке, ударения `silero-stress`, Studio EQ, 48 кГц;
+  ускорение синтеза (`torch.set_num_threads`), чанки ≤180 символов.
+- **Кэш TTS `data/tts_cache`** (`tts_cache.py`): MP3-превью голосов и WAV
+  фразы прощания с автоматической перегенерацией при смене текста/голоса,
+  single-flight и атомарная запись; фоновый prewarm при старте/подключении.
+- **Фикс прощания:** `_speak_farewell_direct` стал async и отправляет
+  `tts start`, свежий `sentence_id` и `client_is_speaking=True`, затем
+  аудио и `LAST` — прощание снова звучит на устройстве.
+- **Веб-админка `/admin`** (`site_settings.py`, `admin_ui.py`, `http_server.py`):
+  устройства по MAC, характер, прощание, голос с превью, новости, LLM-ключи,
+  пользовательские OpenAI-совместимые провайдеры (Yandex Cloud AI Studio).
+- **Локальная музыка на устройстве:** HTTP API `/music/*`, прокси потока и
+  обложек `/music/cover` (iTunes/Deezer, альбом трека), голосовой запуск
+  через MCP-инструменты `self_local_music_*`.
+- Подробности по всем пунктам — в [CHANGELOG.md](CHANGELOG.md).
 
 ### 2026-12-15
 

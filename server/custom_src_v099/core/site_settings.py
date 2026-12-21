@@ -135,6 +135,7 @@ def _empty_state() -> dict:
             "character": "",
             "farewell_phrase": "",
             "news_source": "",
+            "voice": "",
             "llm": {},
         },
         "devices": {},
@@ -151,7 +152,7 @@ def _normalize_state(raw: Any) -> dict:
             st[key] = raw[key]
     g = raw.get("global")
     if isinstance(g, dict):
-        for key in ("assistant_name", "character", "farewell_phrase", "news_source"):
+        for key in ("assistant_name", "character", "farewell_phrase", "news_source", "voice"):
             if isinstance(g.get(key), str):
                 st["global"][key] = g[key]
         llm = g.get("llm")
@@ -331,6 +332,24 @@ def _clean_str(value: Any, limit: int) -> str:
     return str(value or "").strip()[:limit]
 
 
+# Голоса Silero v5_5_ru (tera-tts). Пустой voice = голос из .config.yaml/движка.
+TTS_VOICES = (
+    ("aidar", "Айдар (мужской)"),
+    ("baya", "Бая (женский)"),
+    ("kseniya", "Ксения (женский, по умолчанию)"),
+    ("xenia", "Ксения xenia (женский)"),
+    ("eugene", "Евгений (мужской)"),
+)
+TTS_VOICE_IDS = frozenset(v for v, _ in TTS_VOICES)
+
+
+def _clean_voice(value: Any) -> Tuple[bool, str]:
+    voice = _clean_str(value, 40).lower()
+    if voice and voice not in TTS_VOICE_IDS:
+        return False, f"неизвестный голос: {voice}"
+    return True, voice
+
+
 _DEVICE_FIELDS = (
     ("name", 80),
     ("assistant_name", 80),
@@ -338,6 +357,7 @@ _DEVICE_FIELDS = (
     ("farewell_phrase", 300),
     ("news_source", 40),
     ("model_override", 120),
+    ("voice", 40),
 )
 
 
@@ -351,7 +371,14 @@ def save_device(payload: dict) -> Tuple[bool, Any]:
         dev["mac"] = mac
         dev.setdefault("created", int(time.time()))
         for field, limit in _DEVICE_FIELDS:
-            if field in payload:
+            if field not in payload:
+                continue
+            if field == "voice":
+                ok, val = _clean_voice(payload.get(field))
+                if not ok:
+                    return False, val
+                dev[field] = val
+            else:
                 dev[field] = _clean_str(payload.get(field), limit)
         old = st["devices"].get(mac) or {}
         for field, _ in _DEVICE_FIELDS:
@@ -434,6 +461,10 @@ def effective_for_device(device_id: Any, client_id: Any = None) -> dict:
         val = str(dev.get(field) or "").strip() or str(g.get(field) or "").strip()
         out[field] = val
     out["model_override"] = str(dev.get("model_override") or "").strip()
+    out["voice"] = (
+        str(dev.get("voice") or "").strip().lower()
+        or str(g.get("voice") or "").strip().lower()
+    )
     out["device_mac"] = dev.get("mac") if dev else None
     out["llm"] = _effective_llm_cfg(out["model_override"] or None)
     out["llm_overlay_present"] = bool(
@@ -729,6 +760,11 @@ def save_global_settings(payload: dict) -> Tuple[bool, str]:
         ):
             if field in payload:
                 g[field] = _clean_str(payload.get(field), limit)
+        if "voice" in payload:
+            ok, val = _clean_voice(payload.get("voice"))
+            if not ok:
+                return False, val
+            g["voice"] = val
         _save_state(st)
     return True, "настройки сохранены"
 
@@ -771,7 +807,11 @@ def get_settings_view() -> dict:
             "character": str(g.get("character") or ""),
             "farewell_phrase": str(g.get("farewell_phrase") or ""),
             "news_source": str(g.get("news_source") or ""),
+            "voice": str(g.get("voice") or ""),
         },
+        "tts_voices": [
+            {"id": v, "title": t} for v, t in TTS_VOICES
+        ],
         "devices": devices,
         "seen": seen,
         "llm": get_llm_view(),
@@ -814,13 +854,23 @@ def apply_to_connection(conn) -> dict:
 
     # Язык ответов для prompt_manager.build_enhanced_prompt (agent-base-prompt
     # подставляет {{language}} из TTS-секции; без этого там «中文»).
+    tts_voice = ""
     try:
         sel_tts = (conn.config.get("selected_module") or {}).get("TTS")
         tts_cfg = (conn.config.get("TTS") or {}).get(sel_tts) if sel_tts else None
         if isinstance(tts_cfg, dict):
             tts_cfg["language"] = "русский"
+            voice = str(eff.get("voice") or "").strip().lower()
+            if voice in TTS_VOICE_IDS:
+                tts_cfg["private_voice"] = voice
+                tts_voice = voice
+            else:
+                tts_voice = str(tts_cfg.get("speaker") or "").strip().lower()
     except Exception:
         pass
+    if tts_voice not in TTS_VOICE_IDS:
+        tts_voice = "kseniya"
+    conn.farewell_voice = tts_voice
 
     # 2) Фраза прощания: instruct LLM при закрытии по тишине + детект закрытия
     phrase = eff.get("farewell_phrase") or ""
@@ -833,6 +883,12 @@ def apply_to_connection(conn) -> dict:
             ),
         }
         conn.farewell_phrase = phrase
+        try:
+            from core import tts_cache
+
+            tts_cache.schedule_farewell_pregen(phrase, tts_voice, conn.config)
+        except Exception:
+            pass
     else:
         conn.farewell_phrase = None
 
@@ -876,6 +932,7 @@ def apply_to_connection(conn) -> dict:
         "farewell_phrase": bool(eff.get("farewell_phrase")),
         "news_source": eff.get("news_source"),
         "model_override": eff.get("model_override"),
+        "voice": eff.get("voice"),
     }
     try:
         conn.logger.bind(tag=__name__).info(

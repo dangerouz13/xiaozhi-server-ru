@@ -2,6 +2,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import numpy as np
 import soundfile as sf
 import torch
@@ -9,7 +10,25 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-app = FastAPI(title="TeraTTS + Silero-Stress + Studio EQ")
+try:  # CPU без NNPACK: иначе каждый вызов модели печатает десятки C++-предупреждений
+    torch.backends.nnpack.set_flags(False)
+except Exception:
+    pass
+
+# v5_5_ru на CPU: по умолчанию torch берёт 1 поток (очень медленно).
+# На 8-ядерном сервере явно включаем многопоточность — синтез ускоряется в 2-4 раза.
+try:
+    _threads = int(os.environ.get("TTS_TORCH_THREADS", "0") or 0)
+except ValueError:
+    _threads = 0
+if _threads <= 0:
+    _threads = min(8, os.cpu_count() or 4)
+try:
+    torch.set_num_threads(_threads)
+except Exception:
+    pass
+
+app = FastAPI(title="TeraTTS v5_5_ru + Silero-Stress + Studio EQ")
 
 STUDIO_EQ_FILTER = (
     "highpass=f=85,"
@@ -19,20 +38,185 @@ STUDIO_EQ_FILTER = (
     "loudnorm=I=-16:TP=-1.5:LRA=11"
 )
 
-MAX_CHUNK = 180  # silero v4_ru handles <=200 chars reliably
+MAX_CHUNK = 180  # Silero v5 safe chunk (~180 chars); 1000+ chars OOM/slow
 SAMPLE_RATE = 48000
+DEFAULT_SPEAKER = "kseniya"
+MODEL_PATH = os.environ.get("SILERO_MODEL_PATH", "/app/v5_5_ru.pt")
 
-# Keep cyrillic, latin, digits and basic punctuation; drop emoji/pictographs
-# that would make silero raise "no readable text" ValueError.
-_ALLOWED_RE = re.compile(
-    r"[^A-Za-z0-9"
-    "\u0400-\u04FF"
-    "\u0300-\u036F"
-    r"\s.,!?\-:;()\[\]{}«»\"'…%№/+=@&*#]"
-)
 _WS_RE = re.compile(r"\s+")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?…;:])\s+|\n+")
+# Silero v5_5_ru alphabet: lower-case russian + ё, space, basic punctuation, '+' stress mark.
+_V5_ALLOWED_RE = re.compile(r"[^а-яё+ ,.!?:;\-–…\s]")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,!?;:…])")
+_SPACE_AFTER_PUNCT_RE = re.compile(r"([.,!?;:…])(?=[а-яё])")
 
+# ---------------------------------------------------------------------------
+# Text normalization (numbers / latin / symbols) for the v5_5_ru alphabet
+# ---------------------------------------------------------------------------
+
+_ONES_M = ("ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять")
+_ONES_F = ("ноль", "одна", "две", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять")
+_TEENS = (
+    "десять", "одиннадцать", "двенадцать", "тринадцать", "четырнадцать",
+    "пятнадцать", "шестнадцать", "семнадцать", "восемнадцать", "девятнадцать",
+)
+_TENS = ("", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят", "семьдесят", "восемьдесят", "девяносто")
+_HUNDREDS = ("", "сто", "двести", "триста", "четыреста", "пятьсот", "шестьсот", "семьсот", "восемьсот", "девятьсот")
+_SCALES = (
+    ("", "", ""),
+    ("тысяча", "тысячи", "тысяч"),
+    ("миллион", "миллиона", "миллионов"),
+    ("миллиард", "миллиарда", "миллиардов"),
+)
+
+
+def _plural_form(n: int, forms: tuple) -> str:
+    n100 = n % 100
+    if 11 <= n100 <= 19:
+        return forms[2]
+    n10 = n100 % 10
+    if n10 == 1:
+        return forms[0]
+    if 2 <= n10 <= 4:
+        return forms[1]
+    return forms[2]
+
+
+def _triple_words(n: int, feminine: bool = False) -> str:
+    parts = []
+    h, rem = divmod(n, 100)
+    if h:
+        parts.append(_HUNDREDS[h])
+    if 10 <= rem <= 19:
+        parts.append(_TEENS[rem - 10])
+    else:
+        t, u = divmod(rem, 10)
+        if t:
+            parts.append(_TENS[t])
+        if u:
+            parts.append((_ONES_F if feminine else _ONES_M)[u])
+    return " ".join(parts)
+
+
+def _number_words(value: int) -> str:
+    if value == 0:
+        return "ноль"
+    if value >= 10 ** 12:
+        return " ".join(_ONES_M[int(ch)] for ch in str(value))
+    groups = []
+    while value > 0:
+        groups.append(value % 1000)
+        value //= 1000
+    parts = []
+    for idx in range(len(groups) - 1, -1, -1):
+        g = groups[idx]
+        if g == 0:
+            continue
+        chunk = _triple_words(g, feminine=(idx == 1))
+        if idx > 0:
+            chunk = f"{chunk} {_plural_form(g, _SCALES[idx])}"
+        parts.append(chunk)
+    return " ".join(parts)
+
+
+def _num_part_words(raw: str) -> str:
+    if len(raw) > 12:
+        return " ".join(_ONES_M[int(ch)] for ch in raw)
+    return _number_words(int(raw))
+
+
+def _int_repl(m) -> str:
+    return f" {_num_part_words(m.group(0))} "
+
+
+def _decimal_repl(m) -> str:
+    return f" {_num_part_words(m.group(1))} целых {_num_part_words(m.group(2))} "
+
+
+def _time_repl(m) -> str:
+    hh, mm = m.group(1), m.group(2)
+    hour = _number_words(int(hh))
+    if mm == "00":
+        return f" {hour} ноль ноль "
+    minute = int(mm)
+    if mm.startswith("0"):
+        return f" {hour} ноль {_number_words(minute)} "
+    return f" {hour} {_number_words(minute)} "
+
+
+_LATIN_WORDS = {
+    "wifi": "вай-фай", "wi-fi": "вай-фай", "bluetooth": "блютус", "google": "гугл",
+    "youtube": "ютуб", "iphone": "айфон", "ipad": "айпад", "usb": "ю-эс-би",
+    "ok": "окей", "okay": "окей", "telegram": "телеграм", "whatsapp": "ватсап",
+    "sms": "эс-эм-эс", "gps": "джи-пи-эс", "gpt": "джи-пи-ти", "ai": "эй-ай",
+    "http": "эйч-ти-ти-пи", "https": "эйч-ти-ти-пи-эс", "email": "имейл",
+    "online": "онлайн", "offline": "офлайн", "app": "приложение", "smart": "смарт",
+    "android": "андроид", "apple": "эппл", "windows": "виндовс", "linux": "линукс",
+    "yandex": "яндекс", "alice": "алиса", "hd": "эйч-ди", "tv": "тэ-вэ",
+    "led": "лэд", "pdf": "пэ-дэ-эф", "url": "ур-эл", "api": "эй-пи-ай",
+    "cpu": "си-пи-ю", "gpu": "джи-пи-ю", "it": "ай-ти", "wi": "ви", "fi": "фай",
+}
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]+(?:[-'’][A-Za-z]+)*")
+_LATIN_TRANSLIT = (
+    ("shch", "щ"), ("sch", "щ"), ("sh", "ш"), ("ch", "ч"), ("zh", "ж"), ("kh", "х"),
+    ("ts", "ц"), ("ya", "я"), ("yu", "ю"), ("yo", "ё"), ("ye", "е"), ("ph", "ф"),
+    ("th", "т"), ("ck", "к"), ("qu", "кв"), ("oo", "у"), ("ee", "и"), ("ea", "и"),
+    ("a", "а"), ("b", "б"), ("c", "к"), ("d", "д"), ("e", "е"), ("f", "ф"), ("g", "г"),
+    ("h", "х"), ("i", "и"), ("j", "дж"), ("k", "к"), ("l", "л"), ("m", "м"), ("n", "н"),
+    ("o", "о"), ("p", "п"), ("q", "к"), ("r", "р"), ("s", "с"), ("t", "т"), ("u", "у"),
+    ("v", "в"), ("w", "в"), ("x", "кс"), ("y", "и"), ("z", "з"),
+)
+
+
+def _translit_word(word: str) -> str:
+    s = word.lower()
+    out = []
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if not ch.isalpha():
+            out.append(" ")
+            i += 1
+            continue
+        for src, dst in _LATIN_TRANSLIT:
+            if s.startswith(src, i):
+                out.append(dst)
+                i += len(src)
+                break
+        else:
+            i += 1
+    return "".join(out).strip()
+
+
+def _latin_repl(m) -> str:
+    word = m.group(0)
+    key = word.lower()
+    if key in _LATIN_WORDS:
+        return f" {_LATIN_WORDS[key]} "
+    translated = _translit_word(word)
+    return f" {translated} " if translated else " "
+
+
+def _normalize_text(text: str) -> str:
+    t = text or ""
+    for ch in ("—", "–", "−", "‑", "‒", "―"):
+        t = t.replace(ch, "-")
+    for ch in ("«", "»", '"', "“", "”", "„", "'", "`", "’"):
+        t = t.replace(ch, " ")
+    t = t.replace("%", " процентов ").replace("№", " номер ")
+    t = t.replace("&", " и ").replace("@", " собака ")
+    t = t.replace("+", " плюс ").replace("=", " равно ").replace("#", " ")
+    t = re.sub(r"[\[\](){}<>|/\\^$*_~]", " ", t)
+    t = re.sub(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", _time_repl, t)
+    t = re.sub(r"(?<!\d)(\d+)[.,](\d+)(?!\d)", _decimal_repl, t)
+    t = re.sub(r"\d+", _int_repl, t)
+    t = _LATIN_WORD_RE.sub(_latin_repl, t)
+    return t
+
+
+# ---------------------------------------------------------------------------
+# Accentor (stress marks '+' in the format expected by Silero v5)
+# ---------------------------------------------------------------------------
 
 def _init_accentor():
     try:
@@ -81,36 +265,43 @@ class TTSRequest(BaseModel):
 
 
 SILERO_VOICES = {"aidar", "baya", "kseniya", "xenia", "eugene"}
+VOICE_TITLES = {
+    "aidar": "Айдар (мужской)",
+    "baya": "Бая (женский)",
+    "kseniya": "Ксения (женский, по умолчанию)",
+    "xenia": "Ксения xenia (женский)",
+    "eugene": "Евгений (мужской)",
+}
 
-# Load the TTS model once at startup: per-request torch.hub.load costs seconds.
-_model_lock = __import__("threading").Lock()
+# Load the Silero v5_5_ru package once at startup: it takes seconds otherwise.
+_model_lock = threading.Lock()
+_synth_lock = threading.Lock()
+_v5_pk = None
 _tts_model = None
+_v5_speakers = {}
 
 
 def get_tts_model():
-    global _tts_model
+    """Loads Silero v5_5_ru (torch.package) from MODEL_PATH. Returns (model, speakers)."""
+    global _v5_pk, _tts_model, _v5_speakers
     if _tts_model is None:
         with _model_lock:
             if _tts_model is None:
-                model, _ = torch.hub.load(
-                    repo_or_dir="snakers4/silero-models",
-                    model="silero_tts",
-                    language="ru",
-                    speaker="v4_ru",
-                    trust_repo=True,
-                )
-                _tts_model = model
-    return _tts_model
-
-
-try:
-    get_tts_model()
-except Exception as exc:  # keep serving; first request will retry the load
-    print(f"[warn] TTS model preload failed: {exc}", flush=True)
+                imp = torch.package.PackageImporter(MODEL_PATH)
+                big = imp.load_pickle("tts_models", "model")
+                pk = big.packages[0]
+                _v5_pk = pk
+                _v5_speakers = dict(pk.speaker_to_ids[0])
+                _tts_model = pk.models[0]
+    return _tts_model, _v5_speakers
 
 
 def sanitize(text: str) -> str:
-    text = _ALLOWED_RE.sub(" ", text or "")
+    text = (text or "").lower()
+    text = _V5_ALLOWED_RE.sub(" ", text)
+    text = _WS_RE.sub(" ", text).strip()
+    text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
+    text = _SPACE_AFTER_PUNCT_RE.sub(r"\1 ", text)
     return _WS_RE.sub(" ", text).strip()
 
 
@@ -118,69 +309,129 @@ def _has_letters(text: str) -> bool:
     return any(ch.isalpha() or ch.isdigit() for ch in text)
 
 
+def _split_by_words(text: str, max_len: int) -> list:
+    chunks = []
+    buf = ""
+    for word in text.split(" "):
+        word = word.strip()
+        if not word:
+            continue
+        while len(word) > max_len:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            chunks.append(word[:max_len])
+            word = word[max_len:]
+        cand = f"{buf} {word}".strip() if buf else word
+        if len(cand) <= max_len:
+            buf = cand
+        else:
+            if buf:
+                chunks.append(buf)
+            buf = word
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
 def split_for_tts(text: str) -> list:
-    """Split sanitized text into <=MAX_CHUNK pieces at sentence/word edges."""
+    """Split sanitized text into <=MAX_CHUNK pieces at sentence/clause edge."""
     if len(text) <= MAX_CHUNK:
         return [text]
     parts = [p.strip() for p in _SENT_SPLIT_RE.split(text) if p and p.strip()]
     chunks, current = [], ""
     for part in parts:
         if len(part) > MAX_CHUNK:
-            words = part.split(" ")
-            buf = ""
-            for w in words:
-                cand = f"{buf} {w}".strip() if buf else w
-                if len(cand) <= MAX_CHUNK:
-                    buf = cand
-                else:
-                    if buf:
-                        chunks.append(buf)
-                    buf = w[:MAX_CHUNK]
-            current = _join(current, buf, chunks)
-            continue
-        cand = f"{current} {part}".strip() if current else part
-        if len(cand) <= MAX_CHUNK:
-            current = cand
+            clauses = [
+                c.strip()
+                for c in re.split(r"(?<=[,])\s+|(?<=[—–])\s+", part)
+                if c and c.strip()
+            ]
+            if len(clauses) <= 1:
+                pieces = _split_by_words(part, MAX_CHUNK)
+            else:
+                pieces = []
+                for clause in clauses:
+                    if len(clause) <= MAX_CHUNK:
+                        pieces.append(clause)
+                    else:
+                        pieces.extend(_split_by_words(clause, MAX_CHUNK))
         else:
-            if current:
-                chunks.append(current)
-            current = part
+            pieces = [part]
+        for piece in pieces:
+            cand = f"{current} {piece}".strip() if current else piece
+            if len(cand) <= MAX_CHUNK:
+                current = cand
+            else:
+                if current:
+                    chunks.append(current)
+                current = piece
     if current:
         chunks.append(current)
     return [c for c in chunks if c]
 
 
-def _join(current: str, part: str, chunks: list) -> str:
-    cand = f"{current} {part}".strip() if current else part
-    if len(cand) <= MAX_CHUNK:
-        return cand
-    if current:
-        chunks.append(current)
-    return part
+def _synthesize_chunk(model, text: str, speaker_id: int) -> np.ndarray:
+    """Synthesizes one prepared chunk (lowercase, stressed with '+')."""
+    seq, _ = _v5_pk.preprocess_tacotron(text)
+    seq = seq.unsqueeze(0)
+    n = int(seq.shape[1])
+    args = (
+        seq,
+        torch.LongTensor([int(speaker_id)]),
+        SAMPLE_RATE,
+        None,
+        torch.ones(1, n),
+        torch.ones(1, n),
+        None,
+        None,
+        "cpu",
+        -1,
+        False,
+        torch.zeros(1, n, dtype=torch.long),
+        None,
+    )
+    with torch.no_grad():
+        audio, _ = model(*args)
+    return audio.detach().cpu().numpy().reshape(-1).astype(np.float32)
+
+
+def _warmup_tts() -> None:
+    """Предзагрузка модели + JIT-прогрев первым коротким синтезом (иначе первый
+    реальный запрос тратит ~8-10 с на компиляцию графа)."""
+    try:
+        model, speakers = get_tts_model()
+        _synthesize_chunk(model, "прив+ет", int(speakers.get(DEFAULT_SPEAKER, 2)))
+    except Exception as exc:  # keep serving; first request will retry
+        print(f"[warn] TTS warmup failed: {exc}", flush=True)
+
+
+_warmup_tts()
 
 
 def synthesize_raw_wav(text: str, out_wav_path: str, speaker: str = "default") -> None:
     selected_speaker = (speaker or "default").strip().lower()
     if selected_speaker not in SILERO_VOICES:
-        selected_speaker = "kseniya"
+        selected_speaker = DEFAULT_SPEAKER
 
-    stressed = apply_stress(text or "")
+    normalized = _normalize_text(text or "")
+    stressed = apply_stress(normalized).lower()
     clean = sanitize(stressed)
     if not _has_letters(clean):
         # Nothing pronounceable (emoji/punctuation-only): emit 0.4s silence.
         sf.write(out_wav_path, np.zeros(int(SAMPLE_RATE * 0.4), dtype="float32"), SAMPLE_RATE)
         return
 
-    model = get_tts_model()
+    model, speakers = get_tts_model()
+    speaker_id = speakers.get(selected_speaker, speakers.get(DEFAULT_SPEAKER, 2))
     pieces = []
     for chunk in split_for_tts(clean):
         if not _has_letters(chunk):
             continue
         try:
-            audio = model.apply_tts(text=chunk, speaker=selected_speaker, sample_rate=SAMPLE_RATE)
-            pieces.append(audio.numpy())
-        except ValueError:
-            # silero: chunk had no readable letters after its own cleaning
+            pieces.append(_synthesize_chunk(model, chunk, speaker_id))
+        except Exception as exc:
+            print(f"[warn] chunk synth failed: {exc!r} ({chunk[:60]!r})", flush=True)
             continue
     if not pieces:
         pieces = [np.zeros(int(SAMPLE_RATE * 0.4), dtype="float32")]
@@ -189,11 +440,17 @@ def synthesize_raw_wav(text: str, out_wav_path: str, speaker: str = "default") -
 
 @app.get("/voices")
 async def voices_endpoint():
-    return {"voices": ["default", *sorted(SILERO_VOICES)]}
+    return {
+        "voices": ["default", *sorted(SILERO_VOICES)],
+        "default": DEFAULT_SPEAKER,
+        "titles": VOICE_TITLES,
+    }
 
 
 @app.post("/tts")
-async def tts_endpoint(req: TTSRequest):
+def tts_endpoint(req: TTSRequest):
+    # sync def: FastAPI выполняет синтез в thread-pool, не блокируя /voices и
+    # health-check; _synth_lock сериализует доступ к общей модели.
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as raw_f:
         raw_wav = raw_f.name
     with tempfile.NamedTemporaryFile(suffix=f".{req.format}", delete=False) as eq_f:
@@ -201,7 +458,8 @@ async def tts_endpoint(req: TTSRequest):
 
     try:
         try:
-            synthesize_raw_wav(req.text, raw_wav, req.speaker)
+            with _synth_lock:
+                synthesize_raw_wav(req.text, raw_wav, req.speaker)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"TTS synthesis failed: {exc}")
         cmd = [

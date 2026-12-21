@@ -38,6 +38,7 @@ COPY custom_src_v099/core/skills/ /opt/xiaozhi-esp32-server/core/skills/
 COPY custom_src_v099/core/providers/tts/ /opt/xiaozhi-esp32-server/core/providers/tts/
 COPY custom_src_v099/core/http_server.py /opt/xiaozhi-esp32-server/core/http_server.py
 COPY custom_src_v099/core/site_settings.py /opt/xiaozhi-esp32-server/core/site_settings.py
+COPY custom_src_v099/core/tts_cache.py /opt/xiaozhi-esp32-server/core/tts_cache.py
 COPY custom_src_v099/core/admin_ui.py /opt/xiaozhi-esp32-server/core/admin_ui.py
 COPY custom_src_v099/core/connection.py /opt/xiaozhi-esp32-server/core/connection.py
 COPY custom_src_v099/core/fast_skills_bridge.py /opt/xiaozhi-esp32-server/core/fast_skills_bridge.py

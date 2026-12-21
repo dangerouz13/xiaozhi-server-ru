@@ -1,11 +1,12 @@
 import asyncio
 import json
+import aiohttp
 from aiohttp import web
 from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
 from core.api.vision_handler import VisionHandler
 from core.admin_ui import ADMIN_HTML
-from core import site_settings
+from core import site_settings, tts_cache
 
 TAG = __name__
 
@@ -195,6 +196,7 @@ class SimpleHttpServer:
                         web.get("/admin/api/settings", self.handle_admin_settings_get),
                         web.post("/admin/api/settings", self.handle_admin_settings_post),
                         web.post("/admin/api/device", self.handle_admin_device_post),
+                        web.post("/admin/api/tts/preview", self.handle_admin_tts_preview),
                         web.post("/admin/api/llm", self.handle_admin_llm_post),
                         web.post("/admin/api/news", self.handle_admin_news_post),
                     ]
@@ -218,6 +220,12 @@ class SimpleHttpServer:
                 await runner.setup()
                 site = web.TCPSite(runner, host, port)
                 await site.start()
+                try:
+                    self._tts_prewarm_task = asyncio.create_task(
+                        tts_cache.prewarm_previews(self._tera_tts_url())
+                    )
+                except Exception:
+                    pass
 
                 while True:
                     await asyncio.sleep(3600)
@@ -339,6 +347,45 @@ class SimpleHttpServer:
         if not ok:
             return web.json_response({"ok": False, "error": msg}, status=400)
         return web.json_response({"ok": True, "message": msg})
+
+    def _tera_tts_url(self) -> str:
+        return tts_cache.resolve_tera_tts_url(self.config)
+
+    async def handle_admin_tts_preview(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        payload = payload if isinstance(payload, dict) else {}
+        voice = str(payload.get("voice") or "").strip().lower()
+        if voice not in site_settings.TTS_VOICE_IDS:
+            voice = tts_cache.DEFAULT_VOICE
+        text = str(
+            payload.get("text") or tts_cache.DEFAULT_PREVIEW_TEXT
+        ).strip()[:200] or tts_cache.DEFAULT_PREVIEW_TEXT
+        url = self._tera_tts_url()
+        try:
+            cache_path = tts_cache.preview_cache_path(voice, text)
+            if not tts_cache.is_cache_ready(cache_path):
+                await tts_cache.ensure_preview_cached(voice, text, url)
+            with open(cache_path, "rb") as fh:
+                data = fh.read()
+            if not data:
+                raise RuntimeError("пустой файл кэша примера голоса")
+            return web.Response(
+                body=data,
+                content_type="audio/mpeg",
+                headers={"Cache-Control": "no-store"},
+            )
+        except Exception as exc:
+            self.logger.bind(tag=TAG).warning(f"tts preview error: {exc!r}")
+            return web.json_response(
+                {"ok": False, "error": "не удалось получить пример голоса"},
+                status=502,
+                headers={"Cache-Control": "no-store"},
+            )
 
     async def handle_admin_device_post(self, request):
         if not self._admin_user(request):

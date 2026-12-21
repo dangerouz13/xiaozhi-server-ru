@@ -7,8 +7,39 @@ import aiohttp
 from core.providers.tts.base import TTSProviderBase
 
 
-def _split_long_text(text: str, max_len: int = 150) -> list:
-    """Split long text into chunks by sentence boundaries for faster TTS."""
+def _split_by_words(text: str, max_len: int) -> list:
+    """Fallback: режем слишком длинный фрагмент по словам."""
+    chunks = []
+    buf = ""
+    for word in text.split(" "):
+        word = word.strip()
+        if not word:
+            continue
+        while len(word) > max_len:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            chunks.append(word[:max_len])
+            word = word[max_len:]
+        cand = f"{buf} {word}".strip() if buf else word
+        if len(cand) <= max_len:
+            buf = cand
+        else:
+            if buf:
+                chunks.append(buf)
+            buf = word
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def _split_long_text(text: str, max_len: int = 180) -> list:
+    """Split long text into chunks for faster TTS.
+
+    Для слишком длинных предложений сначала пробуем границы придаточных
+    (запятая, тире) и лишь потом — по словам: так меньше рваных фраз и
+    сохраняется интонация.
+    """
     clean = re.sub(r"\s+", " ", (text or "")).strip()
     if not clean:
         return []
@@ -16,37 +47,38 @@ def _split_long_text(text: str, max_len: int = 150) -> list:
         return [clean]
 
     parts = re.split(r"(?<=[.!?…;:])\s+|\n+", clean)
-    chunks = []
-    current = ""
-
+    units = []
     for part in parts:
         part = part.strip()
         if not part:
             continue
-        if len(part) > max_len:
-            words = part.split(" ")
-            buf = ""
-            for w in words:
-                cand = f"{buf} {w}".strip() if buf else w
-                if len(cand) <= max_len:
-                    buf = cand
-                else:
-                    if buf:
-                        chunks.append(buf)
-                    buf = w[:max_len]
-            if buf:
-                part = buf
+        if len(part) <= max_len:
+            units.append(part)
+            continue
+        clauses = [
+            c.strip()
+            for c in re.split(r"(?<=[,])\s+|(?<=[—–])\s+", part)
+            if c and c.strip()
+        ]
+        if len(clauses) <= 1:
+            units.extend(_split_by_words(part, max_len))
+            continue
+        for clause in clauses:
+            if len(clause) <= max_len:
+                units.append(clause)
             else:
-                continue
+                units.extend(_split_by_words(clause, max_len))
 
-        candidate = f"{current} {part}".strip() if current else part
+    chunks = []
+    current = ""
+    for unit in units:
+        candidate = f"{current} {unit}".strip() if current else unit
         if len(candidate) <= max_len:
             current = candidate
         else:
             if current:
                 chunks.append(current)
-            current = part
-
+            current = unit
     if current:
         chunks.append(current)
     return chunks
@@ -114,7 +146,7 @@ class TTSProvider(TTSProviderBase):
         if not text or not text.strip():
             return None
 
-        chunks = _split_long_text(text.strip(), max_len=150)
+        chunks = _split_long_text(text.strip(), max_len=180)
         if not chunks:
             return None
 

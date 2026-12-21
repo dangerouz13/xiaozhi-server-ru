@@ -81,6 +81,12 @@ th{color:#8a919e;font-weight:500}
         <div><label>Фраза прощания</label><input id="d_farewell" placeholder="До новых встреч!"></div>
         <div><label>Источник новостей</label><select id="d_news"></select></div>
         <div><label>Модель LLM (переопределение, пусто = глобальная)</label><input id="d_model" list="models_list" placeholder="gemini-flash-latest"></div>
+        <div><label>Голос TTS (пусто = как по умолчанию)</label>
+          <div style="display:flex;gap:6px">
+            <select id="d_voice" style="flex:1"></select>
+            <button type="button" onclick="previewVoice('d_voice')" title="Прослушать выбранный голос">▶</button>
+          </div>
+        </div>
       </div>
       <div class="actions">
         <button class="primary" onclick="saveDevice()">Сохранить устройство</button>
@@ -90,7 +96,7 @@ th{color:#8a919e;font-weight:500}
     </div>
     <div class="card">
       <h2>Зарегистрированные устройства</h2>
-      <table><thead><tr><th>MAC</th><th>Название</th><th>Характер</th><th>Прощание</th><th>Новости</th><th>Модель</th><th>Был в сети</th><th></th></tr></thead>
+      <table><thead><tr><th>MAC</th><th>Название</th><th>Характер</th><th>Прощание</th><th>Новости</th><th>Модель</th><th>Голос</th><th>Был в сети</th><th></th></tr></thead>
       <tbody id="dev_rows"></tbody></table>
     </div>
     <div class="card">
@@ -109,6 +115,12 @@ th{color:#8a919e;font-weight:500}
         <div><label>Имя ассистента</label><input id="g_aname"></div>
         <div><label>Фраза прощания</label><input id="g_farewell"></div>
         <div><label>Источник новостей</label><select id="g_news"></select></div>
+        <div><label>Голос TTS по умолчанию</label>
+          <div style="display:flex;gap:6px">
+            <select id="g_voice" style="flex:1"></select>
+            <button type="button" onclick="previewVoice('g_voice')" title="Прослушать выбранный голос">▶</button>
+          </div>
+        </div>
       </div>
       <label>Характер и манера общения</label>
       <textarea id="g_char"></textarea>
@@ -184,6 +196,10 @@ th{color:#8a919e;font-weight:500}
 var DATA = null;
 var EDIT_MAC = null;
 var MODELS = {};
+var PREVIEW_AUDIO = null;
+var PREVIEW_URL = null;
+var PREVIEW_CACHE = {};
+var PREVIEW_LOADING = {};
 
 function toast(text, err){
   var el=document.getElementById('msg');
@@ -257,6 +273,62 @@ function loadModels(){
     var o=document.createElement('option'); o.value=k; o.label=MODELS[k]; dl.appendChild(o);
   });
 }
+function fillVoiceSelect(sel, current, allowEmpty){
+  sel.innerHTML='';
+  if(allowEmpty){ var o=document.createElement('option'); o.value=''; o.textContent='— по умолчанию —'; sel.appendChild(o); }
+  (DATA.tts_voices||[]).forEach(function(v){
+    var o=document.createElement('option'); o.value=v.id; o.textContent=v.title + ' (' + v.id + ')'; sel.appendChild(o);
+  });
+  if(current && !Array.from(sel.options).some(function(o){return o.value===current;})){
+    var o=document.createElement('option'); o.value=current; o.textContent=current; sel.appendChild(o);
+  }
+  sel.value = current || '';
+}
+function fetchPreviewBlob(voice){
+  var key=voice||'';
+  if(PREVIEW_CACHE[key]) return Promise.resolve(PREVIEW_CACHE[key]);
+  if(!PREVIEW_LOADING[key]){
+    PREVIEW_LOADING[key]=fetch('/admin/api/tts/preview',{method:'POST',credentials:'same-origin',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({voice:key})})
+      .then(function(r){
+        if(r.status===401){ showLogin(); throw new Error('Требуется вход'); }
+        if(!r.ok){
+          return r.json().catch(function(){return {};}).then(function(j){
+            throw new Error((j&&j.error)||('HTTP '+r.status));
+          });
+        }
+        return r.blob();
+      })
+      .then(function(blob){ PREVIEW_CACHE[key]=blob; delete PREVIEW_LOADING[key]; return blob; })
+      .catch(function(e){ delete PREVIEW_LOADING[key]; throw e; });
+  }
+  return PREVIEW_LOADING[key];
+}
+function preloadVoicePreviews(){
+  var voices=[''];
+  (DATA.tts_voices||[]).forEach(function(v){ if(voices.indexOf(v.id)<0) voices.push(v.id); });
+  voices.forEach(function(v){
+    if(!PREVIEW_CACHE[v] && !PREVIEW_LOADING[v]){
+      fetchPreviewBlob(v).catch(function(){});
+    }
+  });
+}
+async function previewVoice(selId){
+  var sel=document.getElementById(selId);
+  var voice=sel.value||'';
+  try{
+    if(PREVIEW_AUDIO){ try{ PREVIEW_AUDIO.pause(); }catch(e){} PREVIEW_AUDIO=null; }
+    var blob=PREVIEW_CACHE[voice];
+    if(!blob){
+      toast('Готовлю пример голоса…');
+      blob=await fetchPreviewBlob(voice);
+    }
+    if(PREVIEW_URL){ try{ URL.revokeObjectURL(PREVIEW_URL); }catch(e){} PREVIEW_URL=null; }
+    PREVIEW_URL=URL.createObjectURL(blob);
+    PREVIEW_AUDIO=new Audio(PREVIEW_URL);
+    await PREVIEW_AUDIO.play();
+  }catch(e){ toast(e.message, true); }
+}
 function fmtTime(ts){
   if(!ts) return '—';
   try{ return new Date(ts*1000).toLocaleString('ru-RU'); }catch(e){ return String(ts); }
@@ -266,7 +338,7 @@ function renderDevices(){
   (DATA.devices||[]).forEach(function(d){
     var tr=document.createElement('tr');
     var short = d.character ? d.character.slice(0,60) + (d.character.length>60?'…':'') : 'по умолчанию';
-    tr.innerHTML = '<td class="mono">'+esc(d.mac)+'</td><td>'+esc(d.name||'—')+'</td><td>'+esc(short)+'</td><td>'+esc(d.farewell_phrase||'—')+'</td><td>'+esc(d.news_source||'—')+'</td><td class="mono">'+esc(d.model_override||'—')+'</td><td>'+esc(fmtTime(d.last_seen))+'</td>'+
+    tr.innerHTML = '<td class="mono">'+esc(d.mac)+'</td><td>'+esc(d.name||'—')+'</td><td>'+esc(short)+'</td><td>'+esc(d.farewell_phrase||'—')+'</td><td>'+esc(d.news_source||'—')+'</td><td class="mono">'+esc(d.model_override||'—')+'</td><td>'+esc(d.voice||'—')+'</td><td>'+esc(fmtTime(d.last_seen))+'</td>'+
       '<td><button onclick="editDevice(\\''+esc(d.mac)+'\\')">Изм.</button></td>';
     tb.appendChild(tr);
   });
@@ -290,6 +362,7 @@ function editDevice(mac){
   d_char.value=d.character||''; d_farewell.value=d.farewell_phrase||'';
   fillNewsSelect(d_news, d.news_source||'', true);
   d_model.value=d.model_override||'';
+  fillVoiceSelect(d_voice, d.voice||'', true);
   document.getElementById('dev_del_btn').classList.remove('hidden');
   window.scrollTo({top:0,behavior:'smooth'});
 }
@@ -304,12 +377,14 @@ function resetDeviceForm(){
   document.getElementById('dev_form_title').textContent='Добавить устройство';
   d_mac.value=''; d_name.value=''; d_aname.value=''; d_char.value=''; d_farewell.value=''; d_model.value='';
   fillNewsSelect(d_news, '', true);
+  fillVoiceSelect(d_voice, '', true);
   document.getElementById('dev_del_btn').classList.add('hidden');
 }
 async function saveDevice(){
   try{
     var body={action:'save', mac:d_mac.value, name:d_name.value, assistant_name:d_aname.value,
-      character:d_char.value, farewell_phrase:d_farewell.value, news_source:d_news.value, model_override:d_model.value};
+      character:d_char.value, farewell_phrase:d_farewell.value, news_source:d_news.value,
+      model_override:d_model.value, voice:d_voice.value};
     await api('/admin/api/device',{method:'POST', body:JSON.stringify(body)});
     toast('Устройство сохранено');
     resetDeviceForm(); await loadAll();
@@ -326,12 +401,13 @@ function renderGlobal(){
   var g=DATA.global||{};
   g_aname.value=g.assistant_name||''; g_char.value=g.character||''; g_farewell.value=g.farewell_phrase||'';
   fillNewsSelect(g_news, g.news_source||'', true);
+  fillVoiceSelect(g_voice, g.voice||'', true);
 }
 async function saveGlobal(){
   try{
     await api('/admin/api/settings',{method:'POST', body:JSON.stringify({
       assistant_name:g_aname.value, character:g_char.value,
-      farewell_phrase:g_farewell.value, news_source:g_news.value
+      farewell_phrase:g_farewell.value, news_source:g_news.value, voice:g_voice.value
     })});
     toast('Настройки по умолчанию сохранены'); await loadAll();
   }catch(e){ toast(e.message, true); }
@@ -467,6 +543,7 @@ async function loadAll(){
     renderNews();
     renderLlm();
     showApp();
+    preloadVoicePreviews();
   }catch(e){ if(e.message!=='Требуется вход') toast(e.message,true); }
 }
 document.getElementById('l_pass').addEventListener('keydown', function(ev){ if(ev.key==='Enter') doLogin(); });

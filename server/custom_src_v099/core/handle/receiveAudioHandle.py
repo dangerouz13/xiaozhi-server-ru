@@ -9,7 +9,7 @@ from core.utils.util import audio_to_conn_data
 from core.handle.abortHandle import handleAbortMessage
 from core.handle.intentHandler import handle_user_intent
 from core.utils.output_counter import check_device_output_limit
-from core.handle.sendAudioHandle import send_stt_message, SentenceType
+from core.handle.sendAudioHandle import send_stt_message, send_tts_message, SentenceType
 from core.fast_skills_bridge import any_music_skill_playing
 
 TAG = __name__
@@ -106,12 +106,13 @@ async def startToChat(conn: "ConnectionHandler", text, speaker=None):
     conn.executor.submit(conn.chat, actual_text, depth=0, speaker=speaker)
 
 
-def _speak_farewell_direct(conn: "ConnectionHandler", phrase: str) -> bool:
-    """Произнести настроенную фразу прощания напрямую через TTS, без LLM.
+async def _speak_farewell_direct(conn: "ConnectionHandler", phrase: str) -> bool:
+    """Произнести настроенную фразу прощания из готового аудиофайла, без LLM.
 
-    Так прощание короткое и точное: модель не добавляет лишнего и не
-    «проговаривает» JSON вызова инструмента (handle_exit_intent), который
-    Gemini иногда возвращает текстом вместо tool_calls.
+    Файл кэшируется в data/tts_cache/farewell по ключу (фраза, голос):
+    TTS вызывается один раз, повторные прощания идут мгновенно, а при смене
+    фразы/голоса создаётся новый файл. Если файла ещё нет или TTS недоступен —
+    откатываемся к прежней очереди живого синтеза.
     """
     phrase = " ".join(str(phrase or "").split())
     if not phrase or getattr(conn, "tts", None) is None:
@@ -121,13 +122,55 @@ def _speak_farewell_direct(conn: "ConnectionHandler", phrase: str) -> bool:
         from core.providers.tts.dto.dto import ContentType, TTSMessageDTO
         from core.utils.dialogue import Message
 
-        sentence_id = getattr(conn, "sentence_id", None) or str(uuid.uuid4().hex)
+        voice = (
+            getattr(conn, "farewell_voice", None)
+            or getattr(conn.tts, "speaker", None)
+            or ""
+        )
+        wav_path = None
+        try:
+            from core import tts_cache
+
+            wav_path = await tts_cache.ensure_farewell_cached(
+                phrase, voice, tts_cache.resolve_tera_tts_url(conn.config)
+            )
+        except Exception as exc:
+            try:
+                conn.logger.bind(tag=TAG).warning(
+                    f"farewell cache unavailable, use live TTS: {exc!r}"
+                )
+            except Exception:
+                pass
+            wav_path = None
+
+        # Новая sentence_id сбрасывает старый аудио-флоу-контроллер и
+        # гарантирует, что сообщения не отфильтруются как чужая сессия.
+        sentence_id = str(uuid.uuid4().hex)
         conn.sentence_id = sentence_id
+        conn.client_abort = False
         try:
             conn.dialogue.put(Message(role="assistant", content=phrase))
         except Exception:
             pass
         conn.tts.store_tts_text(sentence_id, phrase)
+
+        # Устройство начинает принимать аудио только в состоянии Speaking:
+        # tts start переводит его туда (раньше прощание уходило без start).
+        await send_tts_message(conn, "start")
+        conn.client_is_speaking = True
+
+        if wav_path:
+            audio_packets = await audio_to_conn_data(conn, wav_path)
+            if audio_packets:
+                conn.tts.tts_audio_queue.put(
+                    (SentenceType.FIRST, audio_packets, phrase, sentence_id)
+                )
+                conn.tts.tts_audio_queue.put(
+                    (SentenceType.LAST, [], None, sentence_id)
+                )
+                return True
+
+        # Fallback: живой синтез через штатную очередь текстов.
         conn.tts.tts_text_queue.put(
             TTSMessageDTO(
                 sentence_id=sentence_id,
@@ -195,7 +238,7 @@ async def no_voice_close_connect(conn: "ConnectionHandler", have_voice):
                 or (end_prompt.get("phrase") if isinstance(end_prompt, dict) else "")
                 or ""
             )
-            if farewell_phrase and _speak_farewell_direct(conn, farewell_phrase):
+            if farewell_phrase and await _speak_farewell_direct(conn, farewell_phrase):
                 conn.logger.bind(tag=TAG).info(
                     f"Прощание произнесено напрямую: {farewell_phrase}"
                 )
