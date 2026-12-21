@@ -1,4 +1,5 @@
 import asyncio
+import json
 from aiohttp import web
 from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
@@ -171,6 +172,16 @@ class SimpleHttpServer:
                         web.post("/news/sources", self.handle_news_sources_post),
                         web.get("/music/categories", self.handle_music_categories),
                         web.get("/music/tracks", self.handle_music_tracks),
+                        web.post("/music/wave/start", self.handle_music_wave_start),
+                        web.post("/music/wave/like", self.handle_music_wave_like),
+                        web.post("/music/wave/dislike", self.handle_music_wave_dislike),
+                        web.post("/music/play", self.handle_music_play),
+                        web.post("/music/play_query", self.handle_music_play_query),
+                        web.post("/music/play_likes", self.handle_music_play_likes),
+                        web.post("/music/next", self.handle_music_next),
+                        web.post("/music/stop", self.handle_music_stop),
+                        web.get("/music/stream/{token}", self.handle_music_stream),
+                        web.get("/music/cover", self.handle_music_cover),
                     ]
                 )
                 app.add_routes(
@@ -587,3 +598,183 @@ class SimpleHttpServer:
         payload = {"ok": True}
         payload.update(data)
         return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    # --- локальное воспроизведение «Волна»/«Музыка» (core/skills/local_music.py)
+
+    async def _music_json_body(self, request) -> dict:
+        try:
+            payload = await request.json()
+        except Exception:
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _music_unauthorized(self):
+        return web.json_response(
+            {"ok": False, "error": "unauthorized"}, status=401,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _music_service(self):
+        from core.skills.local_music import local_music
+
+        return local_music
+
+    async def _music_run(self, coro):
+        try:
+            result = await coro
+        except Exception as exc:
+            self.logger.bind(tag=TAG).warning(f"local music failed: {repr(exc)}")
+            result = {"ok": False, "error": "internal error"}
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def handle_music_wave_start(self, request):
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        return await self._music_run(self._music_service().start_wave())
+
+    async def handle_music_wave_like(self, request):
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        return await self._music_run(self._music_service().like())
+
+    async def handle_music_wave_dislike(self, request):
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        payload = await self._music_json_body(request)
+        return await self._music_run(
+            self._music_service().dislike(payload.get("played_sec"))
+        )
+
+    async def handle_music_play(self, request):
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        payload = await self._music_json_body(request)
+        section = str(payload.get("section") or "").strip().lower()
+        track_id = str(payload.get("track_id") or "").strip()
+        return await self._music_run(
+            self._music_service().play_section(section, track_id)
+        )
+
+    async def handle_music_play_query(self, request):
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        payload = await self._music_json_body(request)
+        query = str(payload.get("query") or "").strip()
+        return await self._music_run(self._music_service().play_query(query))
+
+    async def handle_music_play_likes(self, request):
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        return await self._music_run(self._music_service().play_likes())
+
+    async def handle_music_next(self, request):
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        payload = await self._music_json_body(request)
+        reason = str(payload.get("reason") or "eof")
+        return await self._music_run(
+            self._music_service().next_track(reason, payload.get("played_sec"))
+        )
+
+    async def handle_music_stop(self, request):
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        payload = await self._music_json_body(request)
+        return await self._music_run(
+            self._music_service().stop(payload.get("played_sec"))
+        )
+
+    async def handle_music_cover(self, request):
+        """Прокси обложки: сервер ищет artwork в iTunes/Deezer и отдаёт JPEG
+        устройствам по plain HTTP. Формат тела: JSON-строка метаданных
+        {"ok":true,"album":"..."} + '\\n' + JPEG-байты.
+        """
+        if not self._music_request_allowed(request):
+            return self._music_unauthorized()
+        title = str(request.query.get("title") or "").strip()
+        if not title:
+            return web.json_response(
+                {"ok": False, "error": "bad title"}, status=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        found = await self._music_run_raw(
+            self._music_service().cover_for_title(title)
+        )
+        if not found:
+            return web.json_response(
+                {"ok": False, "error": "cover not found"}, status=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        album, jpeg = found
+        meta = json.dumps(
+            {"ok": True, "album": album or ""}, ensure_ascii=False
+        ).encode("utf-8")
+        return web.Response(
+            body=meta + b"\n" + bytes(jpeg or b""),
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(meta) + 1 + len(jpeg or b"")),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    async def _music_run_raw(self, coro):
+        try:
+            return await coro
+        except Exception as exc:
+            self.logger.bind(tag=TAG).warning(f"local music failed: {repr(exc)}")
+            return None
+
+    async def handle_music_stream(self, request):
+        """Прокси MP3-потока Яндекс Музыки для локального RadioPlayer.
+
+        Авторизация — одноразовый токен в пути (его выдал /music/play|next).
+        Устройству не нужны HTTPS/редиректы Яндекса: только HTTP к серверу.
+        """
+        import aiohttp
+
+        token = request.match_info.get("token") or ""
+        upstream = self._music_service().resolve_stream(token)
+        if not upstream:
+            return web.json_response(
+                {"ok": False, "error": "not found"}, status=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        timeout = aiohttp.ClientTimeout(connect=15, sock_read=30)
+        resp = None
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    upstream, allow_redirects=True,
+                    headers={"Accept-Encoding": "identity"},
+                ) as up:
+                    if up.status not in (200, 206):
+                        self.logger.bind(tag=TAG).warning(
+                            f"music stream upstream HTTP {up.status}"
+                        )
+                        return web.json_response(
+                            {"ok": False, "error": "upstream error"}, status=502,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    resp = web.StreamResponse(
+                        status=200,
+                        headers={
+                            "Content-Type": "audio/mpeg",
+                            "Cache-Control": "no-store",
+                        },
+                    )
+                    await resp.prepare(request)
+                    async for chunk in up.content.iter_chunked(8192):
+                        await resp.write(chunk)
+                    await resp.write_eof()
+                    return resp
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.logger.bind(tag=TAG).debug(f"music stream closed: {repr(exc)}")
+            if resp is not None:
+                return resp
+            return web.json_response(
+                {"ok": False, "error": "stream error"}, status=502,
+                headers={"Cache-Control": "no-store"},
+            )
