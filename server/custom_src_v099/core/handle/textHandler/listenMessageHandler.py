@@ -47,6 +47,13 @@ class ListenTextMessageHandler(TextMessageHandler):
             # 设备从播放模式切回录音模式,清除所有音频状态和缓冲区
             conn.discard_queued_audio()
             conn.reset_audio_states()
+            # Повтор напоминаний «Задач», накопившихся за время офлайна.
+            try:
+                from core import tasks_runtime
+
+                asyncio.create_task(tasks_runtime.on_listen_start(conn))
+            except Exception:
+                pass
         elif msg_json["state"] == "stop":
             if conn.asr is None:
                 conn.mark_pending_voice_stop()

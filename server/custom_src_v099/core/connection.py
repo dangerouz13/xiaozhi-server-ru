@@ -304,6 +304,13 @@ class ConnectionHandler:
 
             # 认证通过,继续处理
             self.websocket = ws
+            # Реестр активных коннектов для доставки напоминаний (скилл «Задачи»).
+            try:
+                from core import tasks_runtime
+
+                tasks_runtime.register_connection(self)
+            except Exception:
+                pass
 
             # 检查是否来自MQTT连接
             request_path = ws.request.path
@@ -1817,6 +1824,12 @@ class ConnectionHandler:
     async def close(self, ws=None):
         """资源清理方法"""
         try:
+            try:
+                from core import tasks_runtime
+
+                tasks_runtime.unregister_connection(self)
+            except Exception:
+                pass
             # 清理 VAD 连接资源
             if (
                     hasattr(self, "vad")

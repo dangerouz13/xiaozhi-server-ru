@@ -18,9 +18,9 @@ xiaozhi-esp32-server:ru-backup (Docker, сеть xiaozhi-net)
    ├── VAD  → Silero (базовый образ)
     ├── LLM  → openai.py: каскад Gemini → Groq → OpenAI с балансировщиком (через SOCKS5-прокси)
    ├── TTS  → tera-tts :8092 (Silero v5_5_ru, 5 голосов, Studio EQ) + кэш tts_cache
-   ├── HTTP :8003 → /admin (настройки), /news/*, /music/* (локальная музыка), OTA
+   ├── HTTP :8003 → /admin (настройки), /news/*, /music/* (локальная музыка), /device/tasks (задачи), OTA
    └── fast_skills_bridge.py → быстрые скиллы ДО обращения к LLM:
-         radio → wave → story → music → weather → news
+         radio → wave → story → music → weather → tasks → news
 ```
 
 - **Быстрые скиллы** перехватывают распознанный текст до LLM: типичные
@@ -37,7 +37,8 @@ xiaozhi-esp32-server:ru-backup (Docker, сеть xiaozhi-net)
 |---|---|
 | `server/Dockerfile` | Образ сервера поверх `ghcr.io/xinnan-tech/xiaozhi-esp32-server:server_0.9.9`: доп. пакеты (`yt-dlp`, `yandex-music`, `socksio`), копирование `custom_src_v099` (включая `tts_cache.py`, `site_settings.py`, `admin_ui.py`) и `patch_*.py`, `TZ=Europe/Moscow`, прокси через build-arg `XZ_HTTP_PROXY` |
 | `server/custom_src_v099/core/connection.py` | Мост быстрых скиллов (`fast_skills_bridge.py`); роутинг фраз, инициализация скиллов, громкость, swallow-флаги, takeover «зомби»-воркеров, guard таймаута при игре скиллов |
-| `server/custom_src_v099/core/skills/` | Скиллы: `music.py`, `wave.py`, `story.py`, `radio.py`, `weather.py`, `news.py`, `local_music.py` (локальная Волна/Музыка на устройстве), `music_catalog.py` |
+| `server/custom_src_v099/core/skills/` | Скиллы: `music.py`, `wave.py`, `story.py`, `radio.py`, `weather.py`, `tasks.py`, `news.py`, `local_music.py` (локальная Волна/Музыка на устройстве), `music_catalog.py` |
+| `server/custom_src_v099/core/tasks_store.py`, `tasks_runtime.py` | Задачи и напоминания: хранилище `data/tasks.json`, токен `data/tasks_config.json`, планировщик напоминаний (TTS онлайн, повтор при подключении) |
 | `server/custom_src_v099/core/providers/` | `llm/openai/openai.py` (LLM-каскад, балансировщик, пользовательские провайдеры вроде Yandex Cloud), `asr/local_http.py` (клиент локального ASR), `tts/tera_http.py` (клиент tera-tts, сегментация длинных фраз), `tts/ru_normalizer.py` (произносимая нормализация чисел/аббревиатур) |
 | `server/custom_src_v099/core/site_settings.py`, `admin_ui.py`, `http_server.py` | Веб-админка `/admin`, настройки в `data/site_settings.json` (глобальные и per-MAC), голос TTS, preview-эндпоинт, HTTP API `/news/*` и `/music/*` |
 | `server/custom_src_v099/core/tts_cache.py` | Дисковый кэш TTS в `data/tts_cache`: превью голосов (`previews/*.mp3`) и готовый WAV прощания (`farewell/*.wav`), ключ = голос+текст+версия, single-flight и атомарная запись |
@@ -81,6 +82,18 @@ seed `user:onyourwave`) с честной аналитикой для реком
 **Погода (`weather`)** — «какая погода», «погода в Санкт-Петербурге».
 open-meteo geocoding + forecast, морфологическая нормализация ~60 городов РФ
 в родительном падеже, город по умолчанию — Краснодар.
+
+**Задачи (`tasks`)** — «напомни завтра в 18:00 позвонить маме», «через
+2 часа выключить духовку», «запиши задачу купить хлеб», «что у меня на
+сегодня», «отметь задачу купить хлеб выполненной», «перенеси задачу … на
+завтра в 10», «удали задачу …». Русский парсер дат/времени (сегодня/завтра/
+послезавтра, дни недели, даты, «через N минут/часов», «в 18:00», «в 7 вечера»,
+утро/день/вечер/ночь) + LLM-JSON fallback для нестандартных фраз. Задачи
+лежат в `data/tasks.json`, напоминания озвучиваются на устройстве; если
+устройство офлайн — напоминание повторяется при следующем подключении.
+Доступно также через админку `/admin` (вкладка «Задачи») и API устройства
+`GET/POST /device/tasks` (заголовок `X-Tasks-Token`, токен — во вкладке
+«Задачи»).
 
 **Новости (`news`)** — «что нового», «новости спорта», «вторые новости»,
 «новости Краснодара». RSS-источники (РИА, ТАСС, РБК, Лента, Интерфакс, Habr,
@@ -149,6 +162,9 @@ Groq как фолбэк; ответы озвучиваются TeraTTS с ра�
 - **Память:** история общения по каждому устройству (`data/.memory.yaml`) —
   просмотр, редактирование, удаление записи и полная очистка; правки сразу
   подхватываются активными сессиями;
+- **Задачи:** список задач и напоминаний (`data/tasks.json`), добавление и
+  редактирование, выбор устройства, отметка выполнения, удаление; там же
+  токен для API устройства `/device/tasks` (`data/tasks_config.json`);
 - настройки хранятся в `data/site_settings.json` (volume, переживают
   пересборку), секреты в API-ответах маскируются.
 
@@ -355,6 +371,15 @@ curl -s -X POST http://<сервер>:8003/news/sources -H 'Content-Type: applic
   яндекс-токен, пароль сервера).
 
 ## Список изменений
+
+### 2026-12-22
+
+- **Скилл «Задачи»** (`core/skills/tasks.py`, `core/tasks_store.py`,
+  `core/tasks_runtime.py`): голосовое планирование задач и напоминаний,
+  хранение в `data/tasks.json`, планировщик напоминаний с озвучкой на
+  устройстве и повтором офлайн-напоминаний при подключении.
+- **Админка `/admin`:** вкладка «Задачи» (CRUD, выбор устройства, токен).
+- **API устройства:** `GET/POST /device/tasks` с токеном `X-Tasks-Token`.
 
 ### 2026-12-21
 

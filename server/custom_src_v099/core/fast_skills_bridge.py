@@ -16,6 +16,7 @@ from core.skills.music import MusicSkill
 from core.skills.wave import WaveSkill
 from core.skills.story import StorySkill
 from core.skills.weather import WeatherSkill
+from core.skills.tasks import TasksSkill
 from core.skills.news import NewsSkill, read_news_config, resolve_default_source
 
 TAG = __name__
@@ -26,6 +27,7 @@ music_skill = MusicSkill()
 wave_skill = WaveSkill()
 story_skill = StorySkill()
 weather_skill = WeatherSkill()
+tasks_skill = TasksSkill()
 # Источник по умолчанию: data/news_sources.json (админка) > news.default_source
 # из .config.yaml > «риа». Оверлей каталога грузится один раз при импорте
 # core.skills.news (см. load_overlay в news.py).
@@ -378,7 +380,15 @@ async def route_fast_skills(text: str, conn=None) -> Optional[str]:
     # ("включи X") would otherwise claim "включи мою волну" as a track name.
     # story_skill also goes first: "расскажи историю про X" must not fall to
     # music's generic query or to the LLM.
-    for skill in (radio_skill, wave_skill, story_skill, music_skill, weather_skill, news_skill):
+    for skill in (
+        radio_skill,
+        wave_skill,
+        story_skill,
+        music_skill,
+        weather_skill,
+        tasks_skill,
+        news_skill,
+    ):
         try:
             reply = await skill.handle(text, conn=conn)
             if reply is not None:

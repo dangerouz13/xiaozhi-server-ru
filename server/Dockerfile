@@ -37,6 +37,8 @@ COPY custom_src_v099/core/providers/asr/ /opt/xiaozhi-esp32-server/core/provider
 COPY custom_src_v099/core/providers/memory/mem_local_short/mem_local_short.py /opt/xiaozhi-esp32-server/core/providers/memory/mem_local_short/mem_local_short.py
 COPY custom_src_v099/core/memory_admin.py /opt/xiaozhi-esp32-server/core/memory_admin.py
 COPY custom_src_v099/core/voiceprint_admin.py /opt/xiaozhi-esp32-server/core/voiceprint_admin.py
+COPY custom_src_v099/core/tasks_store.py /opt/xiaozhi-esp32-server/core/tasks_store.py
+COPY custom_src_v099/core/tasks_runtime.py /opt/xiaozhi-esp32-server/core/tasks_runtime.py
 COPY custom_src_v099/core/skills/ /opt/xiaozhi-esp32-server/core/skills/
 COPY custom_src_v099/core/providers/tts/ /opt/xiaozhi-esp32-server/core/providers/tts/
 COPY custom_src_v099/core/http_server.py /opt/xiaozhi-esp32-server/core/http_server.py

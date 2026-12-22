@@ -1,12 +1,20 @@
 import asyncio
 import json
+import time
 import aiohttp
 from aiohttp import web
 from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
 from core.api.vision_handler import VisionHandler
 from core.admin_ui import ADMIN_HTML
-from core import memory_admin, site_settings, tts_cache, voiceprint_admin
+from core import (
+    memory_admin,
+    site_settings,
+    tasks_runtime,
+    tasks_store,
+    tts_cache,
+    voiceprint_admin,
+)
 
 TAG = __name__
 
@@ -207,6 +215,15 @@ class SimpleHttpServer:
                             "/admin/api/voices/delete",
                             self.handle_admin_voices_delete,
                         ),
+                        web.get("/admin/api/tasks", self.handle_admin_tasks_get),
+                        web.post("/admin/api/tasks", self.handle_admin_tasks_post),
+                    ]
+                )
+                app.add_routes(
+                    [
+                        web.get("/device/tasks", self.handle_device_tasks_get),
+                        web.post("/device/tasks", self.handle_device_tasks_post),
+                        web.options("/device/tasks", self.handle_device_tasks_options),
                     ]
                 )
                 if not self._news_admin_key:
@@ -234,6 +251,12 @@ class SimpleHttpServer:
                     )
                 except Exception:
                     pass
+                try:
+                    tasks_runtime.start_reminder_scheduler()
+                except Exception as exc:
+                    self.logger.bind(tag=TAG).warning(
+                        f"tasks scheduler start failed: {exc!r}"
+                    )
 
                 while True:
                     await asyncio.sleep(3600)
@@ -683,6 +706,297 @@ class SimpleHttpServer:
         if not ok:
             return web.json_response({"ok": False, "error": str(res)}, status=404)
         return web.json_response({"ok": True, "message": f"голос «{name}» удалён"})
+
+    # --- Задачи и напоминания (админка + API устройства) --------------------
+
+    @staticmethod
+    def _tasks_parse_ts(value, field="time"):
+        if value is None or value == "":
+            return None
+        ts = tasks_store.parse_ts(value)
+        if ts is None:
+            raise ValueError(f"неверное время в поле {field}")
+        return ts
+
+    def _device_mac_from_request(self, request, payload=None):
+        raw = ""
+        if isinstance(payload, dict):
+            raw = payload.get("device_mac") or ""
+        if not raw:
+            raw = (
+                request.headers.get("X-Device-MAC")
+                or request.headers.get("X-Device-Id")
+                or request.query.get("device_mac")
+                or ""
+            )
+        return tasks_store.normalize_device_key(raw)
+
+    def _device_tasks_allowed(self, request, device_key):
+        token = (
+            request.headers.get("X-Tasks-Token")
+            or request.query.get("token")
+            or ""
+        )
+        if token and tasks_store.verify_device_token(token, device_key):
+            return True
+        # Устройство, уже известное серверу (настроено в админке или
+        # подключалось по WS), допускается без ручного ввода токена.
+        if not device_key:
+            return False
+        try:
+            from core import site_settings
+
+            return bool(site_settings.is_known_device(device_key))
+        except Exception:
+            return False
+
+    async def handle_admin_tasks_get(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            view = site_settings.get_settings_view()
+            devices = [
+                {"mac": d.get("mac"), "name": d.get("name") or ""}
+                for d in (view.get("devices") or [])
+                if d.get("mac")
+            ]
+        except Exception:
+            devices = []
+        return web.json_response(
+            {
+                "ok": True,
+                "tasks": tasks_store.list_tasks(),
+                "devices": devices,
+                "device_token": tasks_store.get_default_token(),
+                "now": int(time.time()),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_admin_tasks_post(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-объект"}, status=400
+            )
+        action = str(payload.get("action") or "add").lower()
+        try:
+            if action == "add":
+                title = str(payload.get("title") or "").strip()
+                if not title:
+                    return web.json_response(
+                        {"ok": False, "error": "укажите название задачи"}, status=400
+                    )
+                due = self._tasks_parse_ts(payload.get("due"), "due")
+                remind = self._tasks_parse_ts(payload.get("remind_at"), "remind_at")
+                task = tasks_store.add_task(
+                    title,
+                    due=due,
+                    remind_at=remind,
+                    device_mac=payload.get("device_mac"),
+                    source="web",
+                    repeat=payload.get("repeat"),
+                )
+                if not task:
+                    return web.json_response(
+                        {"ok": False, "error": "не удалось добавить задачу"},
+                        status=400,
+                    )
+                return web.json_response(
+                    {"ok": True, "task": task, "message": "задача добавлена"}
+                )
+            if action == "update":
+                fields = {}
+                if "title" in payload:
+                    fields["title"] = payload.get("title")
+                if "due" in payload:
+                    fields["due"] = self._tasks_parse_ts(payload.get("due"), "due")
+                if "remind_at" in payload:
+                    fields["remind_at"] = self._tasks_parse_ts(
+                        payload.get("remind_at"), "remind_at"
+                    )
+                if "device_mac" in payload:
+                    fields["device_mac"] = payload.get("device_mac")
+                if "done" in payload:
+                    fields["done"] = bool(payload.get("done"))
+                if "calendar_event_id" in payload:
+                    fields["calendar_event_id"] = payload.get("calendar_event_id")
+                if "repeat" in payload:
+                    fields["repeat"] = payload.get("repeat")
+                task = tasks_store.update_task(payload.get("id"), **fields)
+                if not task:
+                    return web.json_response(
+                        {"ok": False, "error": "задача не найдена"}, status=404
+                    )
+                return web.json_response(
+                    {"ok": True, "task": task, "message": "задача сохранена"}
+                )
+            if action == "done":
+                task = tasks_store.update_task(
+                    payload.get("id"), done=bool(payload.get("done", True))
+                )
+                if not task:
+                    return web.json_response(
+                        {"ok": False, "error": "задача не найдена"}, status=404
+                    )
+                return web.json_response({"ok": True, "task": task})
+            if action == "delete":
+                if not tasks_store.delete_task(payload.get("id")):
+                    return web.json_response(
+                        {"ok": False, "error": "задача не найдена"}, status=404
+                    )
+                return web.json_response({"ok": True, "message": "удалено"})
+            if action == "clear_done":
+                count = tasks_store.delete_done()
+                return web.json_response(
+                    {"ok": True, "message": f"удалено выполненных: {count}"}
+                )
+            if action == "rotate_token":
+                token = tasks_store.rotate_default_token()
+                return web.json_response(
+                    {"ok": True, "device_token": token, "message": "токен обновлён"}
+                )
+        except ValueError as exc:
+            return web.json_response(
+                {"ok": False, "error": str(exc)}, status=400
+            )
+        except Exception as exc:
+            self.logger.bind(tag=TAG).error(f"admin tasks post: {exc!r}")
+            return web.json_response(
+                {"ok": False, "error": "не удалось сохранить задачу"}, status=500
+            )
+        return web.json_response(
+            {"ok": False, "error": "неизвестное действие"}, status=400
+        )
+
+    async def handle_device_tasks_options(self, request):
+        resp = web.json_response({"ok": True})
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Headers"] = (
+            "Content-Type, X-Tasks-Token, X-Device-MAC, X-Device-Id"
+        )
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        return resp
+
+    async def handle_device_tasks_get(self, request):
+        device_key = self._device_mac_from_request(request)
+        if not self._device_tasks_allowed(request, device_key):
+            return web.json_response(
+                {"ok": False, "error": "unauthorized"},
+                status=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        include_done = str(request.query.get("include_done") or "").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        tasks = tasks_store.list_tasks(
+            include_done=include_done, device_mac=device_key or None
+        )
+        return web.json_response(
+            {"ok": True, "tasks": tasks, "now": int(time.time())},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_device_tasks_post(self, request):
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-объект"}, status=400
+            )
+        device_key = self._device_mac_from_request(request, payload)
+        if not self._device_tasks_allowed(request, device_key):
+            return web.json_response(
+                {"ok": False, "error": "unauthorized"},
+                status=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        action = str(
+            payload.get("action") or ("add" if payload.get("title") else "")
+        ).lower()
+        try:
+            if action == "add":
+                title = str(payload.get("title") or "").strip()
+                if not title:
+                    return web.json_response(
+                        {"ok": False, "error": "укажите название задачи"}, status=400
+                    )
+                due = self._tasks_parse_ts(payload.get("due"), "due")
+                remind = self._tasks_parse_ts(payload.get("remind_at"), "remind_at")
+                task = tasks_store.add_task(
+                    title,
+                    due=due,
+                    remind_at=remind,
+                    device_mac=device_key,
+                    source="device",
+                    repeat=payload.get("repeat"),
+                )
+                if not task:
+                    return web.json_response(
+                        {"ok": False, "error": "не удалось добавить задачу"},
+                        status=400,
+                    )
+                return web.json_response({"ok": True, "task": task})
+            if action == "update":
+                fields = {}
+                if "title" in payload:
+                    fields["title"] = payload.get("title")
+                if "due" in payload:
+                    fields["due"] = self._tasks_parse_ts(payload.get("due"), "due")
+                if "remind_at" in payload:
+                    fields["remind_at"] = self._tasks_parse_ts(
+                        payload.get("remind_at"), "remind_at"
+                    )
+                if "done" in payload:
+                    fields["done"] = bool(payload.get("done"))
+                if "repeat" in payload:
+                    fields["repeat"] = payload.get("repeat")
+                task = tasks_store.update_task(payload.get("id"), **fields)
+                if not task:
+                    return web.json_response(
+                        {"ok": False, "error": "задача не найдена"}, status=404
+                    )
+                return web.json_response({"ok": True, "task": task})
+            if action == "done":
+                task = tasks_store.update_task(
+                    payload.get("id"), done=bool(payload.get("done", True))
+                )
+                if not task:
+                    return web.json_response(
+                        {"ok": False, "error": "задача не найдена"}, status=404
+                    )
+                return web.json_response({"ok": True, "task": task})
+            if action == "delete":
+                if not tasks_store.delete_task(payload.get("id")):
+                    return web.json_response(
+                        {"ok": False, "error": "задача не найдена"}, status=404
+                    )
+                return web.json_response({"ok": True, "message": "удалено"})
+        except ValueError as exc:
+            return web.json_response(
+                {"ok": False, "error": str(exc)}, status=400
+            )
+        except Exception as exc:
+            self.logger.bind(tag=TAG).error(f"device tasks post: {exc!r}")
+            return web.json_response(
+                {"ok": False, "error": "не удалось сохранить задачу"}, status=500
+            )
+        return web.json_response(
+            {"ok": False, "error": "неизвестное действие"}, status=400
+        )
 
     # --- Админка источников новостей (скилл core/skills/news.py) -----------
 

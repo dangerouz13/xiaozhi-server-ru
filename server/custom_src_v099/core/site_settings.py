@@ -509,6 +509,17 @@ def record_seen(device_id: Any, client_id: Any = None) -> str:
     return mac
 
 
+def is_known_device(device_id: Any) -> bool:
+    """Устройство известно серверу: настроено в админке или уже выходило на связь."""
+    key = normalize_mac(device_id) or normalize_any_key(device_id)
+    if not key:
+        return False
+    st = _ensure_initialized()
+    if key in (st.get("devices") or {}):
+        return True
+    return key in (st.get("seen") or {})
+
+
 def find_device(device_id: Any, client_id: Any = None) -> Optional[dict]:
     st = _ensure_initialized()
     devices = st.get("devices", {})

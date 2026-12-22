@@ -66,6 +66,7 @@ th{color:#8a919e;font-weight:500}
     <button class="tab" data-tab="llm" onclick="showTab('llm')">LLM</button>
     <button class="tab" data-tab="voices" onclick="showTab('voices')">Голоса</button>
     <button class="tab" data-tab="memory" onclick="showTab('memory')">Память</button>
+    <button class="tab" data-tab="tasks" onclick="showTab('tasks')">Задачи</button>
     <button class="tab" data-tab="account" onclick="showTab('account')">Аккаунт</button>
   </div>
 
@@ -217,6 +218,45 @@ th{color:#8a919e;font-weight:500}
     <div id="mem_list"></div>
   </div>
 
+  <div id="tab-tasks" class="hidden">
+    <div class="card">
+      <h2 id="task_form_title">Новая задача</h2>
+      <div class="row">
+        <div><label>Название *</label><input id="t_title" placeholder="Купить хлеб"></div>
+        <div><label>Срок (необязательно)</label><input id="t_due" type="datetime-local"></div>
+        <div><label>Напомнить (необязательно)</label><input id="t_remind" type="datetime-local"></div>
+        <div><label>Повтор</label><select id="t_repeat">
+          <option value="">без повтора</option>
+          <option value="daily">каждый день</option>
+          <option value="weekdays">по будням</option>
+          <option value="weekly">каждую неделю</option>
+          <option value="monthly">каждый месяц</option>
+        </select></div>
+        <div><label>Устройство</label><select id="t_device"><option value="">— любое устройство —</option></select></div>
+      </div>
+      <p class="hint">Напоминание приходит голосом на устройство. Если устройство в простое (отключено от сервера), оно само опрашивает сервер и озвучивает наступившее напоминание. Повторное напоминание переносится на следующую дату автоматически.</p>
+      <div class="actions">
+        <button class="primary" onclick="saveTask()">Сохранить задачу</button>
+        <button onclick="resetTaskForm()">Очистить форму</button>
+        <button class="danger hidden" id="task_del_btn" onclick="deleteTaskById()">Удалить</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Список задач</h2>
+      <table><thead><tr><th>Готово</th><th>Задача</th><th>Срок</th><th>Напомнить</th><th>Повтор</th><th>Устройство</th><th>Источник</th><th></th></tr></thead>
+      <tbody id="task_rows"></tbody></table>
+      <div class="actions"><button class="danger" onclick="clearDoneTasks()">Удалить выполненные</button></div>
+    </div>
+    <div class="card">
+      <h2>Доступ с устройства</h2>
+      <p class="hint">Токен нужен только для посторонних клиентов. Устройство, настроенное в админке или уже подключавшееся к серверу, допускается к <span class="mono">/device/tasks</span> по своему MAC без ручного ввода токена. Токен можно дополнительно указать в веб-странице устройства.</p>
+      <div class="row">
+        <div><label>Токен</label><input id="t_token" class="mono" readonly></div>
+      </div>
+      <div class="actions"><button class="danger" onclick="rotateTasksToken()">Сгенерировать новый токен</button></div>
+    </div>
+  </div>
+
   <div id="tab-account" class="hidden">
     <div class="card">
       <h2>Смена пароля</h2>
@@ -288,9 +328,10 @@ async function doLogout(){
 }
 function showTab(name){
   document.querySelectorAll('.tab').forEach(function(b){ b.classList.toggle('active', b.dataset.tab===name); });
-  ['devices','global','news','llm','voices','memory','account'].forEach(function(t){
+  ['devices','global','news','llm','voices','memory','tasks','account'].forEach(function(t){
     document.getElementById('tab-'+t).classList.toggle('hidden', t!==name);
   });
+  if(name==='tasks') loadTasks();
 }
 function fillNewsSelect(sel, current, allowEmpty){
   sel.innerHTML='';
@@ -602,6 +643,162 @@ async function changePassword(){
 }
 var MEM = [];
 var VOICES = [];
+var TASKS = [];
+var TASK_DEVICES = [];
+var TASK_EDIT_ID = null;
+
+function fmtLocalInput(ts){
+  if(!ts) return '';
+  var d = new Date(ts*1000);
+  function p(n){ return (n<10?'0':'')+n; }
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes());
+}
+function toTsFromInput(v){
+  if(!v) return null;
+  var ms = new Date(v).getTime();
+  if(isNaN(ms)) return null;
+  return Math.floor(ms/1000);
+}
+function fillTaskDevices(current){
+  var sel = document.getElementById('t_device');
+  if(!sel) return;
+  sel.innerHTML = '<option value="">— любое устройство —</option>';
+  TASK_DEVICES.forEach(function(d){
+    var o = document.createElement('option');
+    o.value = d.mac || '';
+    o.textContent = (d.name ? d.name + ' (' + d.mac + ')' : d.mac);
+    sel.appendChild(o);
+  });
+  if(current && !Array.from(sel.options).some(function(o){ return o.value===current; })){
+    var o2 = document.createElement('option');
+    o2.value = current; o2.textContent = current; sel.appendChild(o2);
+  }
+  sel.value = current || '';
+}
+async function loadTasks(){
+  try{
+    var d = await api('/admin/api/tasks');
+    TASKS = (d && d.tasks) || [];
+    TASK_DEVICES = (d && d.devices) || [];
+    var tok = document.getElementById('t_token');
+    if(tok) tok.value = (d && d.device_token) || '';
+    var sel = document.getElementById('t_device');
+    fillTaskDevices(sel ? sel.value : '');
+    renderTasks();
+  }catch(e){ toast(e.message, true); }
+}
+function taskDeviceLabel(mac){
+  if(!mac) return 'любое';
+  var hit = TASK_DEVICES.find(function(d){ return d.mac===mac; });
+  return hit && hit.name ? (hit.name + ' (' + mac + ')') : mac;
+}
+function renderTasks(){
+  var tbody = document.getElementById('task_rows');
+  if(!tbody) return;
+  tbody.innerHTML = '';
+  if(!TASKS.length){
+    tbody.innerHTML = '<tr><td colspan="8" class="hint">Задач пока нет.</td></tr>';
+    return;
+  }
+  var repLabels = {daily:'каждый день', weekdays:'по будням', weekly:'каждую неделю', monthly:'каждый месяц'};
+  TASKS.forEach(function(t){
+    var tr = document.createElement('tr');
+    if(t.done) tr.style.opacity = '0.55';
+    var src = t.source==='voice' ? 'голос' : (t.source==='device' ? 'устройство' : 'веб');
+    var due = t.due ? fmtTime(t.due) : '—';
+    var rem = t.remind_at ? fmtTime(t.remind_at) : '—';
+    if(t.remind_at && t.announced_at) rem += ' <span class="badge">объявлено</span>';
+    var rep = repLabels[t.repeat] || '—';
+    tr.innerHTML =
+      '<td><input type="checkbox" style="width:auto" '+(t.done?'checked':'')+
+      ' onchange="toggleTask(\\''+esc(t.id)+'\\', this.checked)"></td>'+
+      '<td>'+esc(t.title)+'</td><td>'+esc(due)+'</td><td>'+rem+'</td>'+
+      '<td>'+esc(rep)+'</td>'+
+      '<td>'+esc(taskDeviceLabel(t.device_mac))+'</td><td>'+esc(src)+'</td>'+
+      '<td><button onclick="editTask(\\''+esc(t.id)+'\\')">Изм.</button> '+
+      '<button class="danger" onclick="deleteTaskRow(\\''+esc(t.id)+'\\')">Удалить</button></td>';
+    tbody.appendChild(tr);
+  });
+}
+function editTask(id){
+  var t = TASKS.find(function(x){ return x.id===id; });
+  if(!t) return;
+  TASK_EDIT_ID = id;
+  document.getElementById('task_form_title').textContent = 'Редактировать задачу';
+  document.getElementById('t_title').value = t.title || '';
+  document.getElementById('t_due').value = fmtLocalInput(t.due);
+  document.getElementById('t_remind').value = fmtLocalInput(t.remind_at);
+  var rsel = document.getElementById('t_repeat');
+  if(rsel) rsel.value = t.repeat || '';
+  fillTaskDevices(t.device_mac || '');
+  document.getElementById('task_del_btn').classList.remove('hidden');
+  window.scrollTo({top:0, behavior:'smooth'});
+}
+function resetTaskForm(){
+  TASK_EDIT_ID = null;
+  document.getElementById('task_form_title').textContent = 'Новая задача';
+  document.getElementById('t_title').value = '';
+  document.getElementById('t_due').value = '';
+  document.getElementById('t_remind').value = '';
+  var rsel = document.getElementById('t_repeat');
+  if(rsel) rsel.value = '';
+  fillTaskDevices('');
+  document.getElementById('task_del_btn').classList.add('hidden');
+}
+async function saveTask(){
+  var title = (document.getElementById('t_title').value || '').trim();
+  if(!title){ toast('Укажите название задачи', true); return; }
+  var body = {
+    action: TASK_EDIT_ID ? 'update' : 'add',
+    title: title,
+    due: document.getElementById('t_due').value ? toTsFromInput(document.getElementById('t_due').value) : null,
+    remind_at: document.getElementById('t_remind').value ? toTsFromInput(document.getElementById('t_remind').value) : null,
+    repeat: document.getElementById('t_repeat') ? document.getElementById('t_repeat').value : '',
+    device_mac: document.getElementById('t_device').value || ''
+  };
+  if(TASK_EDIT_ID) body.id = TASK_EDIT_ID;
+  try{
+    await api('/admin/api/tasks',{method:'POST', body:JSON.stringify(body)});
+    toast('Задача сохранена');
+    resetTaskForm();
+    await loadTasks();
+  }catch(e){ toast(e.message, true); }
+}
+async function toggleTask(id, done){
+  try{
+    await api('/admin/api/tasks',{method:'POST', body:JSON.stringify({action:'done', id:id, done:done})});
+    await loadTasks();
+  }catch(e){ toast(e.message, true); }
+}
+async function deleteTaskRow(id){
+  var t = TASKS.find(function(x){ return x.id===id; });
+  if(!confirm('Удалить задачу «' + (t ? t.title : id) + '»?')) return;
+  try{
+    await api('/admin/api/tasks',{method:'POST', body:JSON.stringify({action:'delete', id:id})});
+    toast('Задача удалена');
+    if(TASK_EDIT_ID===id) resetTaskForm();
+    await loadTasks();
+  }catch(e){ toast(e.message, true); }
+}
+async function deleteTaskById(){
+  if(TASK_EDIT_ID) await deleteTaskRow(TASK_EDIT_ID);
+}
+async function clearDoneTasks(){
+  if(!confirm('Удалить все выполненные задачи?')) return;
+  try{
+    var res = await api('/admin/api/tasks',{method:'POST', body:JSON.stringify({action:'clear_done'})});
+    toast((res && res.message) || 'Выполненные задачи удалены');
+    await loadTasks();
+  }catch(e){ toast(e.message, true); }
+}
+async function rotateTasksToken(){
+  if(!confirm('Сгенерировать новый токен? На устройстве нужно будет указать новый токен.')) return;
+  try{
+    var res = await api('/admin/api/tasks',{method:'POST', body:JSON.stringify({action:'rotate_token'})});
+    document.getElementById('t_token').value = (res && res.device_token) || '';
+    toast('Токен обновлён');
+  }catch(e){ toast(e.message, true); }
+}
 
 async function loadMemory(){
   try{
@@ -737,6 +934,7 @@ async function loadAll(){
     preloadVoicePreviews();
     loadMemory();
     loadVoices();
+    loadTasks();
   }catch(e){ if(e.message!=='Требуется вход') toast(e.message,true); }
 }
 document.getElementById('l_pass').addEventListener('keydown', function(ev){ if(ev.key==='Enter') doLogin(); });
