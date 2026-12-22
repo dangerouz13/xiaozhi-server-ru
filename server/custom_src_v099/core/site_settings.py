@@ -136,6 +136,8 @@ def _empty_state() -> dict:
             "farewell_phrase": "",
             "news_source": "",
             "voice": "",
+            "tts_rate": "",
+            "tts_express": "",
             "llm": {},
         },
         "devices": {},
@@ -152,7 +154,10 @@ def _normalize_state(raw: Any) -> dict:
             st[key] = raw[key]
     g = raw.get("global")
     if isinstance(g, dict):
-        for key in ("assistant_name", "character", "farewell_phrase", "news_source", "voice"):
+        for key in (
+            "assistant_name", "character", "farewell_phrase", "news_source",
+            "voice", "tts_rate", "tts_express",
+        ):
             if isinstance(g.get(key), str):
                 st["global"][key] = g[key]
         llm = g.get("llm")
@@ -350,6 +355,62 @@ def _clean_voice(value: Any) -> Tuple[bool, str]:
     return True, voice
 
 
+# Скорость речи и интонация Silero v5 (SSML prosody).
+TTS_RATE_MIN, TTS_RATE_MAX = 0.7, 1.4
+TTS_EXPRESS_OPTIONS = (
+    ("0.5", "Спокойная"),
+    ("1.0", "Обычная"),
+    ("1.5", "Выразительная"),
+)
+TTS_EXPRESS_IDS = frozenset(v for v, _ in TTS_EXPRESS_OPTIONS)
+
+
+def _clean_tts_rate(value: Any) -> Tuple[bool, str]:
+    raw = _clean_str(value, 10).replace(",", ".")
+    if not raw:
+        return True, ""
+    try:
+        rate = float(raw)
+    except ValueError:
+        return False, "скорость речи должна быть числом от 0.7 до 1.4"
+    if not (TTS_RATE_MIN <= rate <= TTS_RATE_MAX):
+        return False, (
+            f"скорость речи должна быть от {TTS_RATE_MIN} до {TTS_RATE_MAX}"
+        )
+    return True, f"{rate:.2f}"
+
+
+def _clean_tts_express(value: Any) -> Tuple[bool, str]:
+    raw = _clean_str(value, 10).replace(",", ".")
+    if not raw:
+        return True, ""
+    try:
+        val = float(raw)
+    except ValueError:
+        return False, "неизвестная интонация"
+    key = f"{val:.1f}"
+    if key not in TTS_EXPRESS_IDS:
+        return False, "неизвестная интонация"
+    return True, key
+
+
+def _tts_rate_float(value: Any, default: float = 1.0) -> float:
+    try:
+        v = float(str(value or "").replace(",", "."))
+    except (TypeError, ValueError):
+        v = default
+    if v != v:
+        v = default
+    return round(max(TTS_RATE_MIN, min(TTS_RATE_MAX, v)), 2)
+
+
+def _tts_express_float(value: Any, default: float = 1.0) -> float:
+    raw = str(value or "").strip().replace(",", ".")
+    if raw not in TTS_EXPRESS_IDS:
+        return default
+    return float(raw)
+
+
 _DEVICE_FIELDS = (
     ("name", 80),
     ("assistant_name", 80),
@@ -358,6 +419,8 @@ _DEVICE_FIELDS = (
     ("news_source", 40),
     ("model_override", 120),
     ("voice", 40),
+    ("tts_rate", 10),
+    ("tts_express", 10),
 )
 
 
@@ -375,6 +438,16 @@ def save_device(payload: dict) -> Tuple[bool, Any]:
                 continue
             if field == "voice":
                 ok, val = _clean_voice(payload.get(field))
+                if not ok:
+                    return False, val
+                dev[field] = val
+            elif field == "tts_rate":
+                ok, val = _clean_tts_rate(payload.get(field))
+                if not ok:
+                    return False, val
+                dev[field] = val
+            elif field == "tts_express":
+                ok, val = _clean_tts_express(payload.get(field))
                 if not ok:
                     return False, val
                 dev[field] = val
@@ -464,6 +537,14 @@ def effective_for_device(device_id: Any, client_id: Any = None) -> dict:
     out["voice"] = (
         str(dev.get("voice") or "").strip().lower()
         or str(g.get("voice") or "").strip().lower()
+    )
+    out["tts_rate"] = (
+        str(dev.get("tts_rate") or "").strip()
+        or str(g.get("tts_rate") or "").strip()
+    )
+    out["tts_express"] = (
+        str(dev.get("tts_express") or "").strip()
+        or str(g.get("tts_express") or "").strip()
     )
     out["device_mac"] = dev.get("mac") if dev else None
     out["llm"] = _effective_llm_cfg(out["model_override"] or None)
@@ -765,6 +846,16 @@ def save_global_settings(payload: dict) -> Tuple[bool, str]:
             if not ok:
                 return False, val
             g["voice"] = val
+        if "tts_rate" in payload:
+            ok, val = _clean_tts_rate(payload.get("tts_rate"))
+            if not ok:
+                return False, val
+            g["tts_rate"] = val
+        if "tts_express" in payload:
+            ok, val = _clean_tts_express(payload.get("tts_express"))
+            if not ok:
+                return False, val
+            g["tts_express"] = val
         _save_state(st)
     return True, "настройки сохранены"
 
@@ -808,10 +899,17 @@ def get_settings_view() -> dict:
             "farewell_phrase": str(g.get("farewell_phrase") or ""),
             "news_source": str(g.get("news_source") or ""),
             "voice": str(g.get("voice") or ""),
+            "tts_rate": str(g.get("tts_rate") or ""),
+            "tts_express": str(g.get("tts_express") or ""),
         },
         "tts_voices": [
             {"id": v, "title": t} for v, t in TTS_VOICES
         ],
+        "tts_express_options": [
+            {"id": v, "title": t} for v, t in TTS_EXPRESS_OPTIONS
+        ],
+        "tts_rate_min": TTS_RATE_MIN,
+        "tts_rate_max": TTS_RATE_MAX,
         "devices": devices,
         "seen": seen,
         "llm": get_llm_view(),
@@ -855,11 +953,15 @@ def apply_to_connection(conn) -> dict:
     # Язык ответов для prompt_manager.build_enhanced_prompt (agent-base-prompt
     # подставляет {{language}} из TTS-секции; без этого там «中文»).
     tts_voice = ""
+    tts_rate = _tts_rate_float(eff.get("tts_rate"), 1.0)
+    tts_express = _tts_express_float(eff.get("tts_express"), 1.0)
     try:
         sel_tts = (conn.config.get("selected_module") or {}).get("TTS")
         tts_cfg = (conn.config.get("TTS") or {}).get(sel_tts) if sel_tts else None
         if isinstance(tts_cfg, dict):
             tts_cfg["language"] = "русский"
+            tts_cfg["tts_rate"] = tts_rate
+            tts_cfg["tts_express"] = tts_express
             voice = str(eff.get("voice") or "").strip().lower()
             if voice in TTS_VOICE_IDS:
                 tts_cfg["private_voice"] = voice
@@ -871,6 +973,8 @@ def apply_to_connection(conn) -> dict:
     if tts_voice not in TTS_VOICE_IDS:
         tts_voice = "kseniya"
     conn.farewell_voice = tts_voice
+    conn.farewell_rate = tts_rate
+    conn.farewell_express = tts_express
 
     # 2) Фраза прощания: instruct LLM при закрытии по тишине + детект закрытия
     phrase = eff.get("farewell_phrase") or ""
@@ -886,7 +990,10 @@ def apply_to_connection(conn) -> dict:
         try:
             from core import tts_cache
 
-            tts_cache.schedule_farewell_pregen(phrase, tts_voice, conn.config)
+            tts_cache.schedule_farewell_pregen(
+                phrase, tts_voice, conn.config,
+                rate=tts_rate, expressiveness=tts_express,
+            )
         except Exception:
             pass
     else:
@@ -933,6 +1040,8 @@ def apply_to_connection(conn) -> dict:
         "news_source": eff.get("news_source"),
         "model_override": eff.get("model_override"),
         "voice": eff.get("voice"),
+        "tts_rate": tts_rate,
+        "tts_express": tts_express,
     }
     try:
         conn.logger.bind(tag=__name__).info(

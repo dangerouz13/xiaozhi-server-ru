@@ -6,7 +6,7 @@ from config.logger import setup_logging
 from core.api.ota_handler import OTAHandler
 from core.api.vision_handler import VisionHandler
 from core.admin_ui import ADMIN_HTML
-from core import site_settings, tts_cache
+from core import memory_admin, site_settings, tts_cache, voiceprint_admin
 
 TAG = __name__
 
@@ -132,7 +132,7 @@ class SimpleHttpServer:
             port = int(server_config.get("http_port", 8003))
 
             if port:
-                app = web.Application()
+                app = web.Application(client_max_size=32 * 1024 * 1024)
 
                 if read_config_from_api:
                     from core.api.shared_mcp_handler import SharedMcpHandler
@@ -199,6 +199,14 @@ class SimpleHttpServer:
                         web.post("/admin/api/tts/preview", self.handle_admin_tts_preview),
                         web.post("/admin/api/llm", self.handle_admin_llm_post),
                         web.post("/admin/api/news", self.handle_admin_news_post),
+                        web.get("/admin/api/memory", self.handle_admin_memory_get),
+                        web.post("/admin/api/memory", self.handle_admin_memory_post),
+                        web.get("/admin/api/voices", self.handle_admin_voices_get),
+                        web.post("/admin/api/voices", self.handle_admin_voices_upload),
+                        web.post(
+                            "/admin/api/voices/delete",
+                            self.handle_admin_voices_delete,
+                        ),
                     ]
                 )
                 if not self._news_admin_key:
@@ -365,11 +373,25 @@ class SimpleHttpServer:
         text = str(
             payload.get("text") or tts_cache.DEFAULT_PREVIEW_TEXT
         ).strip()[:200] or tts_cache.DEFAULT_PREVIEW_TEXT
+        try:
+            rate = float(payload.get("rate") or tts_cache.DEFAULT_RATE)
+        except (TypeError, ValueError):
+            rate = tts_cache.DEFAULT_RATE
+        try:
+            express = float(
+                payload.get("expressiveness") or tts_cache.DEFAULT_EXPRESS
+            )
+        except (TypeError, ValueError):
+            express = tts_cache.DEFAULT_EXPRESS
+        rate = max(0.65, min(1.55, rate))
+        express = max(0.0, min(2.0, express))
         url = self._tera_tts_url()
         try:
-            cache_path = tts_cache.preview_cache_path(voice, text)
+            cache_path = tts_cache.preview_cache_path(voice, text, rate, express)
             if not tts_cache.is_cache_ready(cache_path):
-                await tts_cache.ensure_preview_cached(voice, text, url)
+                await tts_cache.ensure_preview_cached(
+                    voice, text, url, rate=rate, expressiveness=express
+                )
             with open(cache_path, "rb") as fh:
                 data = fh.read()
             if not data:
@@ -492,6 +514,175 @@ class SimpleHttpServer:
                 {"ok": False, "error": "не удалось сохранить источник"}, status=500
             )
         return web.json_response({"ok": True})
+
+    # --- Память (история общения) и голоса (voiceprint) ---------------------
+
+    async def handle_admin_memory_get(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            entries = memory_admin.list_entries()
+        except Exception as exc:
+            self.logger.bind(tag=TAG).error(f"admin memory get: {exc!r}")
+            return web.json_response(
+                {"ok": False, "error": "не удалось прочитать память"}, status=500
+            )
+        return web.json_response(
+            {"ok": True, "entries": entries}, headers={"Cache-Control": "no-store"}
+        )
+
+    async def handle_admin_memory_post(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-объект"}, status=400
+            )
+        action = str(payload.get("action") or "save")
+        try:
+            if action == "save":
+                ok, msg = memory_admin.save_entry(
+                    payload.get("role_id"), payload.get("content")
+                )
+                if not ok:
+                    return web.json_response(
+                        {"ok": False, "error": msg}, status=400
+                    )
+                return web.json_response({"ok": True, "message": msg})
+            if action == "delete":
+                if not memory_admin.delete_entry(payload.get("role_id")):
+                    return web.json_response(
+                        {"ok": False, "error": "запись не найдена"}, status=404
+                    )
+                return web.json_response({"ok": True, "message": "удалено"})
+            if action == "clear":
+                count = memory_admin.clear_all()
+                return web.json_response(
+                    {"ok": True, "message": f"очищено записей: {count}"}
+                )
+        except Exception as exc:
+            self.logger.bind(tag=TAG).error(f"admin memory post: {exc!r}")
+            return web.json_response(
+                {"ok": False, "error": "не удалось сохранить память"}, status=500
+            )
+        return web.json_response(
+            {"ok": False, "error": "неизвестное действие"}, status=400
+        )
+
+    def _local_asr_base_url(self) -> str:
+        try:
+            sel_asr = (self.config.get("selected_module") or {}).get("ASR") or "LocalASR"
+            asr_cfg = ((self.config.get("ASR") or {}).get(sel_asr) or {})
+            return voiceprint_admin.base_url_from_url(asr_cfg.get("url"))
+        except Exception:
+            return voiceprint_admin.base_url_from_url(None)
+
+    async def handle_admin_voices_get(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        base = self._local_asr_base_url()
+        ok, res = await voiceprint_admin.list_voices(base)
+        if not ok:
+            return web.json_response(
+                {
+                    "ok": True,
+                    "voices": [],
+                    "available": False,
+                    "error": str(res),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        return web.json_response(
+            {"ok": True, "voices": res, "available": True},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_admin_voices_upload(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        fields = {}
+        file_bytes = None
+        filename = "voice.wav"
+        content_type = "application/octet-stream"
+        try:
+            reader = await request.multipart()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается multipart/form-data"}, status=400
+            )
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "file":
+                filename = part.filename or filename
+                content_type = part.headers.get("Content-Type") or content_type
+                buf = bytearray()
+                while True:
+                    chunk = await part.read_chunk(64 * 1024)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > 25 * 1024 * 1024:
+                        return web.json_response(
+                            {"ok": False, "error": "файл больше 25 МБ"}, status=400
+                        )
+                file_bytes = bytes(buf)
+            else:
+                try:
+                    fields[part.name] = await part.text()
+                except Exception:
+                    fields[part.name] = ""
+        ok, name = voiceprint_admin.clean_name(fields.get("name"))
+        if not ok:
+            return web.json_response({"ok": False, "error": name}, status=400)
+        description = voiceprint_admin.clean_description(fields.get("description"))
+        if not file_bytes:
+            return web.json_response(
+                {"ok": False, "error": "не выбран аудиофайл"}, status=400
+            )
+        ok, res = await voiceprint_admin.add_voice(
+            self._local_asr_base_url(),
+            name,
+            description,
+            file_bytes,
+            filename=filename,
+            content_type=content_type,
+        )
+        if not ok:
+            return web.json_response(
+                {"ok": False, "error": str(res)}, status=400
+            )
+        return web.json_response(
+            {"ok": True, "message": f"голос «{name}» добавлен", "voice": res}
+        )
+
+    async def handle_admin_voices_delete(self, request):
+        if not self._admin_user(request):
+            return self._admin_unauthorized()
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "ожидается JSON-тело"}, status=400
+            )
+        ok, name = voiceprint_admin.clean_name(
+            (payload or {}).get("name") if isinstance(payload, dict) else ""
+        )
+        if not ok:
+            return web.json_response({"ok": False, "error": name}, status=400)
+        ok, res = await voiceprint_admin.delete_voice(
+            self._local_asr_base_url(), name
+        )
+        if not ok:
+            return web.json_response({"ok": False, "error": str(res)}, status=404)
+        return web.json_response({"ok": True, "message": f"голос «{name}» удалён"})
 
     # --- Админка источников новостей (скилл core/skills/news.py) -----------
 
@@ -787,14 +978,42 @@ class SimpleHttpServer:
                 {"ok": False, "error": "not found"}, status=404,
                 headers={"Cache-Control": "no-store"},
             )
+        # Range-резюм: RadioPlayer после обрыва Wi-Fi докачивает oneshot-трек
+        # с места обрыва (Range: bytes=N-), а не начинает его заново.
+        start = 0
+        range_hdr = (request.headers.get("Range") or "").strip()
+        if range_hdr.lower().startswith("bytes="):
+            spec = range_hdr[6:].split(",", 1)[0].strip()
+            if spec.endswith("-"):
+                try:
+                    start = max(0, int(spec[:-1]))
+                except ValueError:
+                    start = 0
+            elif "-" in spec:
+                first = spec.split("-", 1)[0].strip()
+                try:
+                    start = max(0, int(first))
+                except ValueError:
+                    start = 0
         timeout = aiohttp.ClientTimeout(connect=15, sock_read=30)
         resp = None
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
+                up_headers = {"Accept-Encoding": "identity"}
+                if start > 0:
+                    up_headers["Range"] = f"bytes={start}-"
                 async with session.get(
-                    upstream, allow_redirects=True,
-                    headers={"Accept-Encoding": "identity"},
+                    upstream, allow_redirects=True, headers=up_headers,
                 ) as up:
+                    if up.status == 416:
+                        hdrs = {
+                            "Cache-Control": "no-store",
+                            "Accept-Ranges": "bytes",
+                        }
+                        cr = up.headers.get("Content-Range")
+                        if cr:
+                            hdrs["Content-Range"] = cr
+                        return web.Response(status=416, headers=hdrs)
                     if up.status not in (200, 206):
                         self.logger.bind(tag=TAG).warning(
                             f"music stream upstream HTTP {up.status}"
@@ -803,16 +1022,63 @@ class SimpleHttpServer:
                             {"ok": False, "error": "upstream error"}, status=502,
                             headers={"Cache-Control": "no-store"},
                         )
-                    resp = web.StreamResponse(
-                        status=200,
-                        headers={
-                            "Content-Type": "audio/mpeg",
-                            "Cache-Control": "no-store",
-                        },
-                    )
+                    try:
+                        up_len = up.headers.get("Content-Length")
+                        up_len_i = int(up_len) if up_len is not None else None
+                    except ValueError:
+                        up_len_i = None
+                    headers = {
+                        "Content-Type": "audio/mpeg",
+                        "Cache-Control": "no-store",
+                        "Accept-Ranges": "bytes",
+                    }
+                    status = 200
+                    skip = 0
+                    if start > 0:
+                        status = 206
+                        if up.status == 206:
+                            up_cr = up.headers.get("Content-Range")
+                            if up_cr:
+                                headers["Content-Range"] = up_cr
+                            if up_len_i is not None:
+                                headers["Content-Length"] = str(up_len_i)
+                        else:
+                            # Апстрим проигнорировал Range (200): пропускаем
+                            # байты вручную, чтобы не отдать трек с начала.
+                            if up_len_i is not None:
+                                if start >= up_len_i:
+                                    return web.Response(
+                                        status=416,
+                                        headers={
+                                            "Cache-Control": "no-store",
+                                            "Accept-Ranges": "bytes",
+                                            "Content-Range": f"bytes */{up_len_i}",
+                                        },
+                                    )
+                                headers["Content-Range"] = (
+                                    f"bytes {start}-{up_len_i - 1}/{up_len_i}"
+                                )
+                                headers["Content-Length"] = str(up_len_i - start)
+                            else:
+                                headers["Content-Range"] = f"bytes {start}-*/*"
+                            skip = start
+                    elif up_len_i is not None:
+                        headers["Content-Length"] = str(up_len_i)
+                    resp = web.StreamResponse(status=status, headers=headers)
                     await resp.prepare(request)
-                    async for chunk in up.content.iter_chunked(8192):
-                        await resp.write(chunk)
+                    if skip > 0:
+                        remaining = skip
+                        async for chunk in up.content.iter_chunked(8192):
+                            if remaining > 0:
+                                if len(chunk) <= remaining:
+                                    remaining -= len(chunk)
+                                    continue
+                                chunk = chunk[remaining:]
+                                remaining = 0
+                            await resp.write(chunk)
+                    else:
+                        async for chunk in up.content.iter_chunked(8192):
+                            await resp.write(chunk)
                     await resp.write_eof()
                     return resp
         except asyncio.CancelledError:

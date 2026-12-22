@@ -128,13 +128,32 @@ class TTSProvider(TTSProviderBase):
             or tts_cfg.get("speaker")
             or "default"
         ).strip().lower()
+
+        def _num(key, default, lo, hi):
+            try:
+                v = float(tts_cfg.get(key, default))
+            except (TypeError, ValueError):
+                v = default
+            if v != v:
+                v = default
+            return max(lo, min(hi, v))
+
+        self.rate = _num("tts_rate", 1.0, 0.65, 1.55)
+        self.pitch = _num("tts_pitch", 0.0, -0.25, 0.28)
+        self.expressiveness = _num("tts_express", 1.0, 0.0, 2.0)
         self.output_dir = tts_cfg.get("output_dir") or "tmp/"
         os.makedirs(self.output_dir, exist_ok=True)
 
     async def _fetch_chunk(self, session: aiohttp.ClientSession, chunk: str) -> bytes:
         async with session.post(
             self.url,
-            json={"text": chunk, "speaker": self.speaker},
+            json={
+                "text": chunk,
+                "speaker": self.speaker,
+                "rate": self.rate,
+                "pitch": self.pitch,
+                "expressiveness": self.expressiveness,
+            },
         ) as resp:
             resp.raise_for_status()
             data = await resp.read()
@@ -146,18 +165,15 @@ class TTSProvider(TTSProviderBase):
         if not text or not text.strip():
             return None
 
-        chunks = _split_long_text(text.strip(), max_len=180)
-        if not chunks:
-            return None
-
-        timeout = aiohttp.ClientTimeout(total=120)
-        blobs = []
+        # Не дробим текст на клиенте: tera-tts сам режет длинный текст на
+        # безопасные чанки и склеивает их в один непрерывный WAV. Один запрос
+        # вместо серии HTTP-вызовов — меньше стыков и задержек.
+        payload_text = text.strip()
+        timeout = aiohttp.ClientTimeout(total=180)
 
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            for chunk in chunks:
-                blobs.append(await self._fetch_chunk(session, chunk))
+            merged = await self._fetch_chunk(session, payload_text)
 
-        merged = _merge_wav_blobs(blobs)
         if not merged:
             raise ValueError("TeraTTS returned empty audio payload")
 

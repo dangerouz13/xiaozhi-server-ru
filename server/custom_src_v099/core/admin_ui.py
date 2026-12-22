@@ -64,6 +64,8 @@ th{color:#8a919e;font-weight:500}
     <button class="tab" data-tab="global" onclick="showTab('global')">По умолчанию</button>
     <button class="tab" data-tab="news" onclick="showTab('news')">Новости</button>
     <button class="tab" data-tab="llm" onclick="showTab('llm')">LLM</button>
+    <button class="tab" data-tab="voices" onclick="showTab('voices')">Голоса</button>
+    <button class="tab" data-tab="memory" onclick="showTab('memory')">Память</button>
     <button class="tab" data-tab="account" onclick="showTab('account')">Аккаунт</button>
   </div>
 
@@ -87,6 +89,10 @@ th{color:#8a919e;font-weight:500}
             <button type="button" onclick="previewVoice('d_voice')" title="Прослушать выбранный голос">▶</button>
           </div>
         </div>
+        <div><label>Скорость речи (0.7–1.4, пусто = по умолчанию)</label>
+          <input id="d_rate" type="number" min="0.7" max="1.4" step="0.05" placeholder="1.0"></div>
+        <div><label>Интонация (пусто = по умолчанию)</label>
+          <select id="d_express"></select></div>
       </div>
       <div class="actions">
         <button class="primary" onclick="saveDevice()">Сохранить устройство</button>
@@ -96,7 +102,7 @@ th{color:#8a919e;font-weight:500}
     </div>
     <div class="card">
       <h2>Зарегистрированные устройства</h2>
-      <table><thead><tr><th>MAC</th><th>Название</th><th>Характер</th><th>Прощание</th><th>Новости</th><th>Модель</th><th>Голос</th><th>Был в сети</th><th></th></tr></thead>
+      <table><thead><tr><th>MAC</th><th>Название</th><th>Характер</th><th>Прощание</th><th>Новости</th><th>Модель</th><th>Голос</th><th>Темп</th><th>Интонация</th><th>Был в сети</th><th></th></tr></thead>
       <tbody id="dev_rows"></tbody></table>
     </div>
     <div class="card">
@@ -121,6 +127,10 @@ th{color:#8a919e;font-weight:500}
             <button type="button" onclick="previewVoice('g_voice')" title="Прослушать выбранный голос">▶</button>
           </div>
         </div>
+        <div><label>Скорость речи по умолчанию (0.7–1.4, пусто = 1.0)</label>
+          <input id="g_rate" type="number" min="0.7" max="1.4" step="0.05" placeholder="1.0"></div>
+        <div><label>Интонация по умолчанию</label>
+          <select id="g_express"></select></div>
       </div>
       <label>Характер и манера общения</label>
       <textarea id="g_char"></textarea>
@@ -178,6 +188,33 @@ th{color:#8a919e;font-weight:500}
       <div class="actions"><button class="primary" onclick="saveLlm()">Сохранить LLM</button></div>
       <p class="hint">Ключи хранятся в data/site_settings.json (не в публичном git), в ответах API показываются только маски.</p>
     </div>
+  </div>
+
+  <div id="tab-voices" class="hidden">
+    <div class="card">
+      <h2>Голоса: кто обращается к устройству</h2>
+      <p class="hint">Загрузите запись голоса (WAV, MP3, OGG или FLAC; 2–10 секунд чистой речи). Устройство будет узнавать говорящего по имени и учитывать это в разговоре.</p>
+      <div class="row">
+        <div><label>Имя голоса *</label><input id="v_name" maxlength="40" placeholder="Иван"></div>
+        <div><label>Описание (необязательно)</label><input id="v_desc" maxlength="200" placeholder="хозяин, любит музыку"></div>
+        <div><label>Аудиофайл *</label><input id="v_file" type="file" accept="audio/*,.wav,.mp3,.ogg,.flac"></div>
+      </div>
+      <div class="actions"><button class="primary" onclick="uploadVoice()">Загрузить голос</button></div>
+      <div id="v_status" class="hint" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h2>Зарегистрированные голоса</h2>
+      <table><thead><tr><th>Имя</th><th>Описание</th><th></th></tr></thead><tbody id="v_rows"></tbody></table>
+    </div>
+  </div>
+
+  <div id="tab-memory" class="hidden">
+    <div class="card">
+      <h2>История общения (память)</h2>
+      <p class="hint">Устройство черпает сведения о прошлых разговорах из «памяти». Здесь можно посмотреть, отредактировать или удалить память каждого устройства. Изменения применяются сразу (активные сессии перечитывают память).</p>
+      <div class="actions"><button class="danger" onclick="clearAllMemory()">Очистить всю историю</button></div>
+    </div>
+    <div id="mem_list"></div>
   </div>
 
   <div id="tab-account" class="hidden">
@@ -251,7 +288,7 @@ async function doLogout(){
 }
 function showTab(name){
   document.querySelectorAll('.tab').forEach(function(b){ b.classList.toggle('active', b.dataset.tab===name); });
-  ['devices','global','news','llm','account'].forEach(function(t){
+  ['devices','global','news','llm','voices','memory','account'].forEach(function(t){
     document.getElementById('tab-'+t).classList.toggle('hidden', t!==name);
   });
 }
@@ -284,12 +321,32 @@ function fillVoiceSelect(sel, current, allowEmpty){
   }
   sel.value = current || '';
 }
-function fetchPreviewBlob(voice){
-  var key=voice||'';
+function fillExpressSelect(sel, current, allowEmpty){
+  sel.innerHTML='';
+  if(allowEmpty){ var o=document.createElement('option'); o.value=''; o.textContent='— по умолчанию —'; sel.appendChild(o); }
+  var opts = DATA.tts_express_options || [{'id':'0.5','title':'Спокойная'},{'id':'1.0','title':'Обычная'},{'id':'1.5','title':'Выразительная'}];
+  opts.forEach(function(x){
+    var o=document.createElement('option'); o.value=x.id; o.textContent=x.title; sel.appendChild(o);
+  });
+  if(current && !Array.from(sel.options).some(function(o){return o.value===current;})){
+    var o=document.createElement('option'); o.value=current; o.textContent=current; sel.appendChild(o);
+  }
+  sel.value = current || '';
+}
+function expressTitle(v){
+  if(!v) return '—';
+  var opts = DATA.tts_express_options || [];
+  var hit = opts.find(function(x){return x.id===v;});
+  return hit ? hit.title : v;
+}
+function fetchPreviewBlob(voice, rate, express){
+  rate = rate || '';
+  express = express || '';
+  var key=(voice||'')+'|'+rate+'|'+express;
   if(PREVIEW_CACHE[key]) return Promise.resolve(PREVIEW_CACHE[key]);
   if(!PREVIEW_LOADING[key]){
     PREVIEW_LOADING[key]=fetch('/admin/api/tts/preview',{method:'POST',credentials:'same-origin',
-      headers:{'Content-Type':'application/json'},body:JSON.stringify({voice:key})})
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({voice:voice||'', rate:rate, expressiveness:express})})
       .then(function(r){
         if(r.status===401){ showLogin(); throw new Error('Требуется вход'); }
         if(!r.ok){
@@ -308,20 +365,27 @@ function preloadVoicePreviews(){
   var voices=[''];
   (DATA.tts_voices||[]).forEach(function(v){ if(voices.indexOf(v.id)<0) voices.push(v.id); });
   voices.forEach(function(v){
-    if(!PREVIEW_CACHE[v] && !PREVIEW_LOADING[v]){
-      fetchPreviewBlob(v).catch(function(){});
+    var key=(v||'')+'||';
+    if(!PREVIEW_CACHE[key] && !PREVIEW_LOADING[key]){
+      fetchPreviewBlob(v,'','').catch(function(){});
     }
   });
 }
 async function previewVoice(selId){
   var sel=document.getElementById(selId);
   var voice=sel.value||'';
+  var prefix = (selId==='d_voice') ? 'd' : 'g';
+  var rateEl=document.getElementById(prefix+'_rate');
+  var expEl=document.getElementById(prefix+'_express');
+  var rate=rateEl ? rateEl.value : '';
+  var express=expEl ? expEl.value : '';
+  var key=voice+'|'+rate+'|'+express;
   try{
     if(PREVIEW_AUDIO){ try{ PREVIEW_AUDIO.pause(); }catch(e){} PREVIEW_AUDIO=null; }
-    var blob=PREVIEW_CACHE[voice];
+    var blob=PREVIEW_CACHE[key];
     if(!blob){
       toast('Готовлю пример голоса…');
-      blob=await fetchPreviewBlob(voice);
+      blob=await fetchPreviewBlob(voice, rate, express);
     }
     if(PREVIEW_URL){ try{ URL.revokeObjectURL(PREVIEW_URL); }catch(e){} PREVIEW_URL=null; }
     PREVIEW_URL=URL.createObjectURL(blob);
@@ -338,7 +402,7 @@ function renderDevices(){
   (DATA.devices||[]).forEach(function(d){
     var tr=document.createElement('tr');
     var short = d.character ? d.character.slice(0,60) + (d.character.length>60?'…':'') : 'по умолчанию';
-    tr.innerHTML = '<td class="mono">'+esc(d.mac)+'</td><td>'+esc(d.name||'—')+'</td><td>'+esc(short)+'</td><td>'+esc(d.farewell_phrase||'—')+'</td><td>'+esc(d.news_source||'—')+'</td><td class="mono">'+esc(d.model_override||'—')+'</td><td>'+esc(d.voice||'—')+'</td><td>'+esc(fmtTime(d.last_seen))+'</td>'+
+    tr.innerHTML = '<td class="mono">'+esc(d.mac)+'</td><td>'+esc(d.name||'—')+'</td><td>'+esc(short)+'</td><td>'+esc(d.farewell_phrase||'—')+'</td><td>'+esc(d.news_source||'—')+'</td><td class="mono">'+esc(d.model_override||'—')+'</td><td>'+esc(d.voice||'—')+'</td><td>'+esc(d.tts_rate||'—')+'</td><td>'+esc(expressTitle(d.tts_express))+'</td><td>'+esc(fmtTime(d.last_seen))+'</td>'+
       '<td><button onclick="editDevice(\\''+esc(d.mac)+'\\')">Изм.</button></td>';
     tb.appendChild(tr);
   });
@@ -363,6 +427,8 @@ function editDevice(mac){
   fillNewsSelect(d_news, d.news_source||'', true);
   d_model.value=d.model_override||'';
   fillVoiceSelect(d_voice, d.voice||'', true);
+  d_rate.value=d.tts_rate||'';
+  fillExpressSelect(d_express, d.tts_express||'', true);
   document.getElementById('dev_del_btn').classList.remove('hidden');
   window.scrollTo({top:0,behavior:'smooth'});
 }
@@ -376,6 +442,7 @@ function resetDeviceForm(){
   EDIT_MAC=null;
   document.getElementById('dev_form_title').textContent='Добавить устройство';
   d_mac.value=''; d_name.value=''; d_aname.value=''; d_char.value=''; d_farewell.value=''; d_model.value='';
+  d_rate.value=''; fillExpressSelect(d_express, '', true);
   fillNewsSelect(d_news, '', true);
   fillVoiceSelect(d_voice, '', true);
   document.getElementById('dev_del_btn').classList.add('hidden');
@@ -384,7 +451,8 @@ async function saveDevice(){
   try{
     var body={action:'save', mac:d_mac.value, name:d_name.value, assistant_name:d_aname.value,
       character:d_char.value, farewell_phrase:d_farewell.value, news_source:d_news.value,
-      model_override:d_model.value, voice:d_voice.value};
+      model_override:d_model.value, voice:d_voice.value,
+      tts_rate:d_rate.value, tts_express:d_express.value};
     await api('/admin/api/device',{method:'POST', body:JSON.stringify(body)});
     toast('Устройство сохранено');
     resetDeviceForm(); await loadAll();
@@ -402,12 +470,15 @@ function renderGlobal(){
   g_aname.value=g.assistant_name||''; g_char.value=g.character||''; g_farewell.value=g.farewell_phrase||'';
   fillNewsSelect(g_news, g.news_source||'', true);
   fillVoiceSelect(g_voice, g.voice||'', true);
+  g_rate.value=g.tts_rate||'';
+  fillExpressSelect(g_express, g.tts_express||'', true);
 }
 async function saveGlobal(){
   try{
     await api('/admin/api/settings',{method:'POST', body:JSON.stringify({
       assistant_name:g_aname.value, character:g_char.value,
-      farewell_phrase:g_farewell.value, news_source:g_news.value, voice:g_voice.value
+      farewell_phrase:g_farewell.value, news_source:g_news.value, voice:g_voice.value,
+      tts_rate:g_rate.value, tts_express:g_express.value
     })});
     toast('Настройки по умолчанию сохранены'); await loadAll();
   }catch(e){ toast(e.message, true); }
@@ -529,6 +600,126 @@ async function changePassword(){
     p_old.value=''; p_new.value=''; toast('Пароль изменён');
   }catch(e){ toast(e.message, true); }
 }
+var MEM = [];
+var VOICES = [];
+
+async function loadMemory(){
+  try{
+    var d = await api('/admin/api/memory');
+    MEM = (d && d.entries) || [];
+    renderMemory();
+  }catch(e){ toast(e.message, true); }
+}
+function renderMemory(){
+  var box=document.getElementById('mem_list');
+  if(!box) return;
+  box.innerHTML='';
+  if(!MEM.length){
+    box.innerHTML='<div class="card hint">История общения пуста.</div>';
+    return;
+  }
+  MEM.forEach(function(m, i){
+    var card=document.createElement('div'); card.className='card';
+    var title = esc(m.device_name || m.role_id) + ' <span class="badge mono">' + esc(m.role_id) + '</span>';
+    if(!m.is_json){ title += ' <span class="badge">текст</span>'; }
+    card.innerHTML = '<h2>' + title + '</h2>' +
+      '<textarea id="mem_' + i + '" class="mono" style="min-height:200px" spellcheck="false">' + esc(m.content) + '</textarea>' +
+      '<div class="actions">' +
+      '<button class="primary" onclick="saveMemory(' + i + ')">Сохранить</button>' +
+      '<button class="danger" onclick="deleteMemory(' + i + ')">Удалить</button>' +
+      '</div>';
+    box.appendChild(card);
+  });
+}
+async function saveMemory(i){
+  var m = MEM[i]; if(!m) return;
+  var ta = document.getElementById('mem_' + i);
+  var content = ta ? ta.value : '';
+  try{
+    await api('/admin/api/memory',{method:'POST', body:JSON.stringify({action:'save', role_id:m.role_id, content:content})});
+    toast('Память сохранена');
+    await loadMemory();
+  }catch(e){ toast(e.message, true); }
+}
+async function deleteMemory(i){
+  var m = MEM[i]; if(!m) return;
+  if(!confirm('Удалить память устройства «' + (m.device_name || m.role_id) + '»?')) return;
+  try{
+    await api('/admin/api/memory',{method:'POST', body:JSON.stringify({action:'delete', role_id:m.role_id})});
+    toast('Память удалена');
+    await loadMemory();
+  }catch(e){ toast(e.message, true); }
+}
+async function clearAllMemory(){
+  if(!confirm('Очистить всю историю общения на всех устройствах? Это действие нельзя отменить.')) return;
+  try{
+    var res = await api('/admin/api/memory',{method:'POST', body:JSON.stringify({action:'clear'})});
+    toast((res && res.message) || 'История очищена');
+    await loadMemory();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function loadVoices(){
+  try{
+    var d = await api('/admin/api/voices');
+    VOICES = (d && d.voices) || [];
+    var st = document.getElementById('v_status');
+    if(st){
+      if(d && d.available === false){
+        st.textContent = 'Сервис распознавания голоса недоступен: ' + (d.error || 'нет связи с local-asr');
+      } else {
+        st.textContent = 'Голосов зарегистрировано: ' + VOICES.length;
+      }
+    }
+    renderVoices();
+  }catch(e){ toast(e.message, true); }
+}
+function renderVoices(){
+  var tbody=document.getElementById('v_rows');
+  if(!tbody) return;
+  tbody.innerHTML='';
+  if(!VOICES.length){
+    tbody.innerHTML='<tr><td colspan="3" class="hint">Голоса ещё не зарегистрированы.</td></tr>';
+    return;
+  }
+  VOICES.forEach(function(v, i){
+    var tr=document.createElement('tr');
+    tr.innerHTML = '<td>' + esc(v.name) + '</td><td>' + esc(v.description || '—') + '</td>' +
+      '<td><button class="danger" onclick="deleteVoice(' + i + ')">Удалить</button></td>';
+    tbody.appendChild(tr);
+  });
+}
+async function uploadVoice(){
+  var fileInput = document.getElementById('v_file');
+  var f = fileInput && fileInput.files && fileInput.files[0];
+  if(!f){ toast('Выберите аудиофайл', true); return; }
+  var fd = new FormData();
+  fd.append('name', v_name.value);
+  fd.append('description', v_desc.value);
+  fd.append('file', f, f.name);
+  try{
+    var r = await fetch('/admin/api/voices',{method:'POST', credentials:'same-origin', body:fd});
+    var data = null;
+    try{ data = await r.json(); }catch(e){}
+    if(r.status === 401){ showLogin(); throw new Error('Требуется вход'); }
+    if(!r.ok || !data || data.ok === false){
+      throw new Error((data && data.error) || ('HTTP ' + r.status));
+    }
+    toast(data.message || 'Голос добавлен');
+    v_name.value=''; v_desc.value=''; fileInput.value='';
+    await loadVoices();
+  }catch(e){ toast(e.message, true); }
+}
+async function deleteVoice(i){
+  var v = VOICES[i]; if(!v) return;
+  if(!confirm('Удалить голос «' + v.name + '»?')) return;
+  try{
+    await api('/admin/api/voices/delete',{method:'POST', body:JSON.stringify({name:v.name})});
+    toast('Голос удалён');
+    await loadVoices();
+  }catch(e){ toast(e.message, true); }
+}
+
 async function loadAll(){
   try{
     var me = await api('/admin/api/me');
@@ -544,6 +735,8 @@ async function loadAll(){
     renderLlm();
     showApp();
     preloadVoicePreviews();
+    loadMemory();
+    loadVoices();
   }catch(e){ if(e.message!=='Требуется вход') toast(e.message,true); }
 }
 document.getElementById('l_pass').addEventListener('keydown', function(ev){ if(ev.key==='Enter') doLogin(); });

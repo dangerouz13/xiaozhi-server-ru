@@ -986,6 +986,26 @@ class ConnectionHandler:
         except Exception as e:
             self.logger.bind(tag=TAG).warning(f"声纹识别初始化失败: {str(e)}")
 
+    def _voiceprint_prompt_config(self):
+        """Конфиг голосов для промпта: локальный local-asr (голоса из админки)."""
+        try:
+            cfg = dict(self.config.get("voiceprint") or {})
+            from core import voiceprint_admin
+
+            sel_asr = (self.config.get("selected_module") or {}).get("ASR") or "LocalASR"
+            asr_cfg = ((self.config.get("ASR") or {}).get(sel_asr) or {})
+            base = voiceprint_admin.base_url_from_url(asr_cfg.get("url"))
+            speakers = voiceprint_admin.get_speakers_sync(base)
+            if speakers:
+                existing = list(cfg.get("speakers") or [])
+                for item in speakers:
+                    if item not in existing:
+                        existing.append(item)
+                cfg["speakers"] = existing
+            return cfg
+        except Exception:
+            return self.config.get("voiceprint", {}) or {}
+
     async def _background_initialize(self):
         """在后台初始化配置和组件（完全不阻塞主循环）"""
         try:
@@ -1360,12 +1380,13 @@ class ConnectionHandler:
                 self.system_introduced_speakers.add(cs)
                 speaker_for_system = cs
 
+            vp_prompt_cfg = self._voiceprint_prompt_config()
             if self.intent_type == "function_call" and functions is not None:
                 # 使用支持functions的streaming接口
                 llm_responses = self.llm.response_with_functions(
                     self.session_id,
                     self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {}), speaker_for_system
+                        memory_str, vp_prompt_cfg, speaker_for_system
                     ),
                     functions=functions,
                 )
@@ -1373,7 +1394,7 @@ class ConnectionHandler:
                 llm_responses = self.llm.response(
                     self.session_id,
                     self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {}), speaker_for_system
+                        memory_str, vp_prompt_cfg, speaker_for_system
                     ),
                 )
         except Exception as e:

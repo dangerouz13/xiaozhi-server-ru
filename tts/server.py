@@ -23,10 +23,19 @@ except ValueError:
     _threads = 0
 if _threads <= 0:
     _threads = min(8, os.cpu_count() or 4)
-try:
-    torch.set_num_threads(_threads)
-except Exception:
-    pass
+
+
+def _ensure_torch_threads() -> None:
+    """torch.package.load_pickle сбрасывает число потоков к 1 — возвращаем
+    настроенное значение после загрузки модели и перед синтезом."""
+    try:
+        if torch.get_num_threads() != _threads:
+            torch.set_num_threads(_threads)
+    except Exception:
+        pass
+
+
+_ensure_torch_threads()
 
 app = FastAPI(title="TeraTTS v5_5_ru + Silero-Stress + Studio EQ")
 
@@ -38,7 +47,7 @@ STUDIO_EQ_FILTER = (
     "loudnorm=I=-16:TP=-1.5:LRA=11"
 )
 
-MAX_CHUNK = 180  # Silero v5 safe chunk (~180 chars); 1000+ chars OOM/slow
+MAX_CHUNK = 400  # Silero v5: 400 символов безопасно; 1000+ символов OOM/slow
 SAMPLE_RATE = 48000
 DEFAULT_SPEAKER = "kseniya"
 MODEL_PATH = os.environ.get("SILERO_MODEL_PATH", "/app/v5_5_ru.pt")
@@ -262,6 +271,26 @@ class TTSRequest(BaseModel):
     text: str
     speaker: str = "default"
     format: str = "wav"
+    # Prosody: rate 1.0 = обычный темп (0.65..1.55), pitch -0.25..+0.28,
+    # expressiveness 0 = спокойно, 1 = обычная интонация, 2 = выразительная.
+    rate: float = 1.0
+    pitch: float = 0.0
+    expressiveness: float = 1.0
+
+
+RATE_MIN, RATE_MAX = 0.65, 1.55
+PITCH_MIN, PITCH_MAX = -0.25, 0.28
+EXPRESS_MIN, EXPRESS_MAX = 0.0, 2.0
+
+
+def _clamp_float(value, default, lo, hi):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = default
+    if v != v:  # NaN
+        v = default
+    return max(lo, min(hi, v))
 
 
 SILERO_VOICES = {"aidar", "baya", "kseniya", "xenia", "eugene"}
@@ -293,6 +322,7 @@ def get_tts_model():
                 _v5_pk = pk
                 _v5_speakers = dict(pk.speaker_to_ids[0])
                 _tts_model = pk.models[0]
+                _ensure_torch_threads()
     return _tts_model, _v5_speakers
 
 
@@ -371,8 +401,102 @@ def split_for_tts(text: str) -> list:
     return [c for c in chunks if c]
 
 
+_SSML_SENT_RE = re.compile(r"[^.!?…]+(?:[.!?…]+|$)")
+
+
+def _xml_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _split_sentences_ssml(text: str) -> list:
+    parts = [m.group(0).strip() for m in _SSML_SENT_RE.finditer(text)]
+    parts = [p for p in parts if p]
+    return parts or ([text.strip()] if text.strip() else [])
+
+
+def _fmt_pitch_pct(value: float) -> str:
+    # Модель v5 трактует pitch без знака как понижение, поэтому всегда +/-.
+    pct = int(round(value * 100))
+    sign = "+" if pct >= 0 else "-"
+    return f"{sign}{abs(pct)}%"
+
+
+def build_ssml(text: str, rate: float = 1.0, pitch: float = 0.0,
+               expressiveness: float = 1.0) -> str:
+    """Собрать SSML для Silero v5_5_ru: темп/тон + автоинтонация.
+
+    Вопросы звучат чуть выше и медленнее, восклицания — выше и бодрее,
+    многоточие — с паузой; между предложениями вставляется пауза.
+    """
+    base_rate = _clamp_float(rate, 1.0, RATE_MIN, RATE_MAX)
+    base_pitch = _clamp_float(pitch, 0.0, PITCH_MIN, PITCH_MAX)
+    expr = _clamp_float(expressiveness, 1.0, EXPRESS_MIN, EXPRESS_MAX)
+    sentences = _split_sentences_ssml(text)
+    if not sentences:
+        return "<speak></speak>"
+    parts = []
+    base_break = int(round(140 + 90 * expr))  # 230ms при обычной интонации
+    for i, sent in enumerate(sentences):
+        tail = sent.rstrip()
+        s_rate = base_rate
+        s_pitch = base_pitch
+        extra_break = 0
+        if tail.endswith("?"):
+            s_rate *= 1.0 - 0.03 * expr
+            s_pitch += 0.08 * expr
+        elif "!" in tail[-2:]:
+            s_rate *= 1.0 + 0.03 * expr
+            s_pitch += 0.10 * expr
+        elif tail.endswith("…") or tail.endswith("..."):
+            s_rate *= 1.0 - 0.04 * expr
+            s_pitch -= 0.02 * expr
+            extra_break = int(round(120 * expr))
+        s_rate = max(RATE_MIN, min(RATE_MAX, s_rate))
+        s_pitch = max(PITCH_MIN, min(PITCH_MAX, s_pitch))
+        parts.append(
+            f'<prosody rate="{int(round(s_rate * 100))}%" '
+            f'pitch="{_fmt_pitch_pct(s_pitch)}">{_xml_escape(sent)}</prosody>'
+        )
+        if i < len(sentences) - 1:
+            pause = max(100, min(900, base_break + extra_break))
+            parts.append(f' <break time="{pause}ms"/> ')
+    return "<speak>" + "".join(parts) + "</speak>"
+
+
+def _synthesize_chunk_ssml(ssml_text: str, speaker: str) -> np.ndarray:
+    """Синтез через штатный apply_tts модели: ударения, ё, тип предложения
+    (вопрос/восклицание) и SSML-prosody."""
+    audio = _v5_pk.apply_tts(
+        ssml_text=ssml_text, speaker=speaker, sample_rate=SAMPLE_RATE
+    )
+    if isinstance(audio, tuple):
+        audio = audio[0]
+    if hasattr(audio, "detach"):
+        audio = audio.detach().cpu().numpy()
+    return np.asarray(audio, dtype=np.float32).reshape(-1)
+
+
+def _trim_silence_edge(audio: np.ndarray, leading: bool,
+                       threshold: float = 0.004, keep: int = 1920) -> np.ndarray:
+    """Срезать тишину на стыке склеиваемых чанков (оставляем ~40мс)."""
+    if audio.size == 0:
+        return audio
+    loud = np.flatnonzero(np.abs(audio) > threshold)
+    if loud.size == 0:
+        return audio
+    if leading:
+        start = max(0, int(loud[0]) - keep)
+        return audio[start:]
+    end = min(audio.size, int(loud[-1]) + 1 + keep)
+    return audio[:end]
+
+
 def _synthesize_chunk(model, text: str, speaker_id: int) -> np.ndarray:
-    """Synthesizes one prepared chunk (lowercase, stressed with '+')."""
+    """Fallback: ручной вызов модели (lowercase, stressed with '+')."""
     seq, _ = _v5_pk.preprocess_tacotron(text)
     seq = seq.unsqueeze(0)
     n = int(seq.shape[1])
@@ -400,8 +524,11 @@ def _warmup_tts() -> None:
     """Предзагрузка модели + JIT-прогрев первым коротким синтезом (иначе первый
     реальный запрос тратит ~8-10 с на компиляцию графа)."""
     try:
-        model, speakers = get_tts_model()
-        _synthesize_chunk(model, "прив+ет", int(speakers.get(DEFAULT_SPEAKER, 2)))
+        get_tts_model()
+        _synthesize_chunk_ssml(
+            build_ssml("привет", rate=1.0, pitch=0.0, expressiveness=1.0),
+            DEFAULT_SPEAKER,
+        )
     except Exception as exc:  # keep serving; first request will retry
         print(f"[warn] TTS warmup failed: {exc}", flush=True)
 
@@ -409,32 +536,58 @@ def _warmup_tts() -> None:
 _warmup_tts()
 
 
-def synthesize_raw_wav(text: str, out_wav_path: str, speaker: str = "default") -> None:
+def synthesize_raw_wav(text: str, out_wav_path: str, speaker: str = "default",
+                       rate: float = 1.0, pitch: float = 0.0,
+                       expressiveness: float = 1.0) -> None:
     selected_speaker = (speaker or "default").strip().lower()
     if selected_speaker not in SILERO_VOICES:
         selected_speaker = DEFAULT_SPEAKER
 
     normalized = _normalize_text(text or "")
-    stressed = apply_stress(normalized).lower()
-    clean = sanitize(stressed)
+    # Чистый текст без внешних '+' — apply_tts сам ставит ударения и ё.
+    clean = sanitize(normalized.lower())
     if not _has_letters(clean):
         # Nothing pronounceable (emoji/punctuation-only): emit 0.4s silence.
         sf.write(out_wav_path, np.zeros(int(SAMPLE_RATE * 0.4), dtype="float32"), SAMPLE_RATE)
         return
 
+    _ensure_torch_threads()
     model, speakers = get_tts_model()
     speaker_id = speakers.get(selected_speaker, speakers.get(DEFAULT_SPEAKER, 2))
+    rate = _clamp_float(rate, 1.0, RATE_MIN, RATE_MAX)
+    pitch = _clamp_float(pitch, 0.0, PITCH_MIN, PITCH_MAX)
+    expressiveness = _clamp_float(
+        expressiveness, 1.0, EXPRESS_MIN, EXPRESS_MAX
+    )
     pieces = []
     for chunk in split_for_tts(clean):
         if not _has_letters(chunk):
             continue
         try:
-            pieces.append(_synthesize_chunk(model, chunk, speaker_id))
+            ssml = build_ssml(
+                chunk, rate=rate, pitch=pitch, expressiveness=expressiveness
+            )
+            pieces.append(_synthesize_chunk_ssml(ssml, selected_speaker))
         except Exception as exc:
-            print(f"[warn] chunk synth failed: {exc!r} ({chunk[:60]!r})", flush=True)
-            continue
+            print(f"[warn] ssml synth failed: {exc!r} ({chunk[:60]!r})", flush=True)
+            try:
+                fallback_text = sanitize(apply_stress(chunk).lower())
+                pieces.append(_synthesize_chunk(model, fallback_text, speaker_id))
+            except Exception as exc2:
+                print(f"[warn] chunk synth failed: {exc2!r} ({chunk[:60]!r})", flush=True)
     if not pieces:
         pieces = [np.zeros(int(SAMPLE_RATE * 0.4), dtype="float32")]
+    # Внутренние стыки чанков не должны добавлять хвостовую/начальную тишину
+    # модели по 0.15-0.25с: подрезаем края у промежуточных кусков.
+    if len(pieces) > 1:
+        trimmed = []
+        for i, piece in enumerate(pieces):
+            if i > 0:
+                piece = _trim_silence_edge(piece, leading=True)
+            if i < len(pieces) - 1:
+                piece = _trim_silence_edge(piece, leading=False)
+            trimmed.append(piece)
+        pieces = trimmed
     sf.write(out_wav_path, np.concatenate(pieces), SAMPLE_RATE)
 
 
@@ -459,7 +612,11 @@ def tts_endpoint(req: TTSRequest):
     try:
         try:
             with _synth_lock:
-                synthesize_raw_wav(req.text, raw_wav, req.speaker)
+                synthesize_raw_wav(
+                    req.text, raw_wav, req.speaker,
+                    rate=req.rate, pitch=req.pitch,
+                    expressiveness=req.expressiveness,
+                )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"TTS synthesis failed: {exc}")
         cmd = [

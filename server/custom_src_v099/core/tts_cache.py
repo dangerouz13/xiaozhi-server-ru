@@ -15,9 +15,13 @@ import os
 import uuid
 import aiohttp
 
-PREVIEW_VERSION = "preview-v1"
-FAREWELL_VERSION = "farewell-v1"
+PREVIEW_VERSION = "preview-v2"
+FAREWELL_VERSION = "farewell-v2"
 DEFAULT_VOICE = "kseniya"
+DEFAULT_RATE = 1.0
+DEFAULT_EXPRESS = 1.0
+RATE_MIN, RATE_MAX = 0.65, 1.55
+EXPRESS_MIN, EXPRESS_MAX = 0.0, 2.0
 DEFAULT_PREVIEW_TEXT = (
     "Привет! Это пример звучания моего голоса. Так я буду читать ответы."
 )
@@ -60,24 +64,54 @@ def _cache_dir(kind: str) -> str:
     return path
 
 
-def _digest(voice: str, text: str, version: str) -> str:
-    payload = f"{version}\n{voice}\n{text}".encode("utf-8")
+def _norm_rate(value) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = DEFAULT_RATE
+    if v != v:
+        v = DEFAULT_RATE
+    return round(max(RATE_MIN, min(RATE_MAX, v)), 2)
+
+
+def _norm_express(value) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = DEFAULT_EXPRESS
+    if v != v:
+        v = DEFAULT_EXPRESS
+    return round(max(EXPRESS_MIN, min(EXPRESS_MAX, v)), 2)
+
+
+def _digest(voice: str, text: str, version: str,
+            rate: float = DEFAULT_RATE,
+            expressiveness: float = DEFAULT_EXPRESS) -> str:
+    payload = (
+        f"{version}\n{voice}\n{_norm_rate(rate):.2f}\n"
+        f"{_norm_express(expressiveness):.2f}\n{text}"
+    ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:24]
 
 
-def preview_cache_path(voice, text=DEFAULT_PREVIEW_TEXT) -> str:
+def preview_cache_path(voice, text=DEFAULT_PREVIEW_TEXT,
+                       rate=DEFAULT_RATE,
+                       expressiveness=DEFAULT_EXPRESS) -> str:
     v = normalize_voice(voice)
     text = str(text or "").strip()[:200] or DEFAULT_PREVIEW_TEXT
     return os.path.join(
-        _cache_dir("previews"), f"{v}_{_digest(v, text, PREVIEW_VERSION)}.mp3"
+        _cache_dir("previews"),
+        f"{v}_{_digest(v, text, PREVIEW_VERSION, rate, expressiveness)}.mp3",
     )
 
 
-def farewell_cache_path(phrase, voice) -> str:
+def farewell_cache_path(phrase, voice, rate=DEFAULT_RATE,
+                        expressiveness=DEFAULT_EXPRESS) -> str:
     v = normalize_voice(voice)
     phrase = " ".join(str(phrase or "").split())
     return os.path.join(
-        _cache_dir("farewell"), f"{v}_{_digest(v, phrase, FAREWELL_VERSION)}.wav"
+        _cache_dir("farewell"),
+        f"{v}_{_digest(v, phrase, FAREWELL_VERSION, rate, expressiveness)}.wav",
     )
 
 
@@ -130,14 +164,22 @@ def prepare_tts_text(text: str) -> str:
     return value.strip()
 
 
-async def _fetch_to_file(url: str, text: str, voice: str, fmt: str, path: str) -> str:
+async def _fetch_to_file(url: str, text: str, voice: str, fmt: str, path: str,
+                         rate=DEFAULT_RATE,
+                         expressiveness=DEFAULT_EXPRESS) -> str:
     tmp = f"{path}.{uuid.uuid4().hex}.tmp"
     try:
         timeout = aiohttp.ClientTimeout(total=90)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
                 url,
-                json={"text": text, "speaker": voice, "format": fmt},
+                json={
+                    "text": text,
+                    "speaker": voice,
+                    "format": fmt,
+                    "rate": _norm_rate(rate),
+                    "expressiveness": _norm_express(expressiveness),
+                },
             ) as resp:
                 if resp.status != 200:
                     body = (await resp.text())[:300]
@@ -157,7 +199,9 @@ async def _fetch_to_file(url: str, text: str, voice: str, fmt: str, path: str) -
             pass
 
 
-async def _ensure_file(path: str, url: str, spoken: str, voice: str, fmt: str) -> str:
+async def _ensure_file(path: str, url: str, spoken: str, voice: str, fmt: str,
+                       rate=DEFAULT_RATE,
+                       expressiveness=DEFAULT_EXPRESS) -> str:
     """Single-flight: параллельные запросы одного ключа ждут одну генерацию."""
     if is_cache_ready(path):
         return path
@@ -165,7 +209,9 @@ async def _ensure_file(path: str, url: str, spoken: str, voice: str, fmt: str) -
     if task is None or task.done():
         async def _run():
             try:
-                return await _fetch_to_file(url, spoken, voice, fmt, path)
+                return await _fetch_to_file(
+                    url, spoken, voice, fmt, path, rate, expressiveness
+                )
             finally:
                 _inflight.pop(path, None)
 
@@ -174,35 +220,49 @@ async def _ensure_file(path: str, url: str, spoken: str, voice: str, fmt: str) -
     return await asyncio.shield(task)
 
 
-async def ensure_preview_cached(voice, text, tts_url: str) -> str:
+async def ensure_preview_cached(voice, text, tts_url: str,
+                                rate=DEFAULT_RATE,
+                                expressiveness=DEFAULT_EXPRESS) -> str:
     v = normalize_voice(voice)
     text = str(text or "").strip()[:200] or DEFAULT_PREVIEW_TEXT
-    path = preview_cache_path(v, text)
+    rate = _norm_rate(rate)
+    expressiveness = _norm_express(expressiveness)
+    path = preview_cache_path(v, text, rate, expressiveness)
     if is_cache_ready(path):
         return path
     spoken = prepare_tts_text(text) or text
-    return await _ensure_file(path, tts_url, spoken, v, "mp3")
+    return await _ensure_file(
+        path, tts_url, spoken, v, "mp3", rate, expressiveness
+    )
 
 
-async def ensure_farewell_cached(phrase, voice, tts_url: str) -> str:
+async def ensure_farewell_cached(phrase, voice, tts_url: str,
+                                 rate=DEFAULT_RATE,
+                                 expressiveness=DEFAULT_EXPRESS) -> str:
     phrase = " ".join(str(phrase or "").split())
     if not phrase:
         raise ValueError("пустая фраза прощания")
     v = normalize_voice(voice)
-    path = farewell_cache_path(phrase, v)
+    rate = _norm_rate(rate)
+    expressiveness = _norm_express(expressiveness)
+    path = farewell_cache_path(phrase, v, rate, expressiveness)
     if is_cache_ready(path):
         return path
     spoken = prepare_tts_text(phrase) or phrase
-    return await _ensure_file(path, tts_url, spoken, v, "wav")
+    return await _ensure_file(
+        path, tts_url, spoken, v, "wav", rate, expressiveness
+    )
 
 
-def schedule_farewell_pregen(phrase, voice, config) -> None:
+def schedule_farewell_pregen(phrase, voice, config,
+                             rate=DEFAULT_RATE,
+                             expressiveness=DEFAULT_EXPRESS) -> None:
     """Фоновая генерация файла прощания (не блокирует коннект устройства)."""
     phrase = " ".join(str(phrase or "").split())
     if not phrase:
         return
     try:
-        if is_cache_ready(farewell_cache_path(phrase, voice)):
+        if is_cache_ready(farewell_cache_path(phrase, voice, rate, expressiveness)):
             return
     except Exception:
         return
@@ -210,7 +270,9 @@ def schedule_farewell_pregen(phrase, voice, config) -> None:
 
     async def _run():
         try:
-            await ensure_farewell_cached(phrase, voice, url)
+            await ensure_farewell_cached(
+                phrase, voice, url, rate, expressiveness
+            )
         except Exception:
             pass
 

@@ -34,6 +34,9 @@ RUN set -eu; \
 
 COPY custom_src_v099/core/providers/llm/openai/openai.py /opt/xiaozhi-esp32-server/core/providers/llm/openai/openai.py
 COPY custom_src_v099/core/providers/asr/ /opt/xiaozhi-esp32-server/core/providers/asr/
+COPY custom_src_v099/core/providers/memory/mem_local_short/mem_local_short.py /opt/xiaozhi-esp32-server/core/providers/memory/mem_local_short/mem_local_short.py
+COPY custom_src_v099/core/memory_admin.py /opt/xiaozhi-esp32-server/core/memory_admin.py
+COPY custom_src_v099/core/voiceprint_admin.py /opt/xiaozhi-esp32-server/core/voiceprint_admin.py
 COPY custom_src_v099/core/skills/ /opt/xiaozhi-esp32-server/core/skills/
 COPY custom_src_v099/core/providers/tts/ /opt/xiaozhi-esp32-server/core/providers/tts/
 COPY custom_src_v099/core/http_server.py /opt/xiaozhi-esp32-server/core/http_server.py

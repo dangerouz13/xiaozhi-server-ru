@@ -127,12 +127,19 @@ async def _speak_farewell_direct(conn: "ConnectionHandler", phrase: str) -> bool
             or getattr(conn.tts, "speaker", None)
             or ""
         )
+        rate = getattr(conn, "farewell_rate", None)
+        if rate is None:
+            rate = getattr(conn.tts, "rate", 1.0)
+        express = getattr(conn, "farewell_express", None)
+        if express is None:
+            express = getattr(conn.tts, "expressiveness", 1.0)
         wav_path = None
         try:
             from core import tts_cache
 
             wav_path = await tts_cache.ensure_farewell_cached(
-                phrase, voice, tts_cache.resolve_tera_tts_url(conn.config)
+                phrase, voice, tts_cache.resolve_tera_tts_url(conn.config),
+                rate=rate, expressiveness=express,
             )
         except Exception as exc:
             try:
