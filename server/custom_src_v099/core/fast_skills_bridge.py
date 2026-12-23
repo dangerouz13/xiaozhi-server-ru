@@ -335,12 +335,26 @@ async def route_fast_skills(text: str, conn=None) -> Optional[str]:
         is_bare_wave = bool(
             re.fullmatch(r"\s*(?:моя\s+волна|мою\s+волну)\s*[!.]?\s*", t_stop)
         )
-        if has_wave and not wave_stop and (
-            is_bare_wave
-            or re.search(
-                r"\b(включи|включай|запусти|поставь|играй|давай|хочу|слушать)\b",
+        has_neg = bool(
+            re.search(
+                r"\bне\s+(?:включай|надо|хочу|хочется|ставить|врубай|запускай|играй)\b",
                 t_stop,
             )
+        )
+        has_play_verb = bool(
+            re.search(
+                r"\b(включ\w*|вкл\w*|вруб\w*|запуст\w*|постав\w*|играй\w*"
+                r"|дава\w*|хочу|хочется|слуша\w*)\b",
+                t_stop,
+            )
+        )
+        is_short_wave = (
+            len(t_stop.split()) <= 4
+            and bool(re.search(r"\bмо[яю]|\bволн[ауые]", t_stop))
+            and not has_neg
+        )
+        if has_wave and not wave_stop and not has_neg and (
+            is_bare_wave or has_play_verb or is_short_wave
         ):
             _schedule_local_mcp(conn, "self.local_music.wave")
             return "Включаю мою волну."

@@ -639,13 +639,29 @@ class WaveSkill:
             return "Не получилось добавить трек в нравится."
 
         # Start: wave word + play verb, or the bare phrase "моя волна".
+        # ASR иногда теряет «включи» («я моя волну») или искажает глагол
+        # («включ...»/«вруб...»), поэтому кроме глаголов допускаем короткую
+        # фразу про волну без отрицания и без других действий.
         is_bare = bool(re.fullmatch(r"\s*(?:моя\s+волна|мою\s+волну)\s*[!.]?\s*", t))
-        if is_bare or (
-            has_wave
-            and re.search(
-                r"\b(включи|включай|запусти|поставь|играй|давай|хочу|слушать)\b", t
+        has_neg = bool(
+            re.search(
+                r"\bне\s+(?:включай|надо|хочу|хочется|ставить|врубай|запускай|играй)\b",
+                t,
             )
-        ):
+        )
+        has_play_verb = bool(
+            re.search(
+                r"\b(включ\w*|вкл\w*|вруб\w*|запуст\w*|постав\w*|играй\w*"
+                r"|дава\w*|хочу|хочется|слуша\w*)\b",
+                t,
+            )
+        )
+        is_short_wave = (
+            len(t.split()) <= 4
+            and bool(re.search(r"\bмо[яю]|\bволн[ауые]", t))
+            and not has_neg
+        )
+        if is_bare or (has_wave and not has_neg and (has_play_verb or is_short_wave)):
             if self.playing:
                 return "Моя волна уже играет. Можно сказать «пропусти», «нравится» или «стоп»."
             return await self._start_wave(conn)
