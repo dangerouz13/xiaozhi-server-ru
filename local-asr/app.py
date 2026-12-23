@@ -24,7 +24,10 @@ META_PATH = VOICES_DIR / "voices.json"
 
 GUEST = "Гость"
 TARGET_SR = 16000
-THRESHOLD = 0.72
+# Живой звук с ESP32 (короткие фразы, дальний микрофон) даёт косинусное
+# сходство с эталоном ~0.5–0.65, поэтому порог 0.72 не срабатывал.
+THRESHOLD = float(os.getenv("VOICE_THRESHOLD", "0.50"))
+MIN_MARGIN = float(os.getenv("VOICE_MARGIN", "0.025"))
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9 _-]{0,39}$")
 
@@ -81,14 +84,42 @@ def identify_speaker(pcm_bytes: bytes, sr: int) -> str:
         return GUEST
     audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
     if len(audio_np) < sr * 0.6:
+        print(f"[voices] too short: {len(audio_np) / sr:.2f}s", flush=True)
         return GUEST
-    emb = encoder.embed_utterance(audio_np)
-    best_name, best_score = GUEST, THRESHOLD
-    for name, ref_emb in items:
-        score = float(np.dot(emb, ref_emb))
-        if score > best_score:
-            best_score = score
-            best_name = name
+    if sr != TARGET_SR:
+        audio_np = librosa.resample(audio_np, orig_sr=sr, target_sr=TARGET_SR)
+        sr = TARGET_SR
+    # Живой звук с микрофона тихий/с паузами и шумом. Эталоны при загрузке
+    # проходят preprocess_wav (VAD + нормализация громкости), поэтому вход
+    # тоже обязательно обрабатываем так же — иначе один и тот же голос
+    # получает совсем другой эмбеддинг и не проходит порог.
+    try:
+        wav = preprocess_wav(audio_np, source_sr=sr)
+    except Exception as exc:
+        print(f"[voices] preprocess failed: {exc}", flush=True)
+        wav = audio_np
+    if len(wav) < int(TARGET_SR * 0.4):
+        print(f"[voices] too short after preprocess: {len(wav) / TARGET_SR:.2f}s", flush=True)
+        return GUEST
+    emb = encoder.embed_utterance(wav)
+    scored = sorted(
+        ((float(np.dot(emb, ref_emb)), name) for name, ref_emb in items),
+        reverse=True,
+    )
+    top_score, top_name = scored[0]
+    second_score = scored[1][0] if len(scored) > 1 else -1.0
+    best_name = GUEST
+    if top_score >= THRESHOLD and (
+        len(scored) == 1 or (top_score - second_score) >= MIN_MARGIN
+    ):
+        best_name = top_name
+    all_scores = " ".join(f"{name}={score:.3f}" for score, name in scored)
+    print(
+        f"[voices] speaker={best_name} top={top_name} score={top_score:.3f} "
+        f"second={second_score:.3f} len={len(wav) / TARGET_SR:.2f}s "
+        f"threshold={THRESHOLD:.2f} margin={MIN_MARGIN:.2f} [{all_scores}]",
+        flush=True,
+    )
     return best_name
 
 

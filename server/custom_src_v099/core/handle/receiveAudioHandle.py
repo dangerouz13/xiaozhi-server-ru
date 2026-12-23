@@ -106,7 +106,9 @@ async def startToChat(conn: "ConnectionHandler", text, speaker=None):
     conn.executor.submit(conn.chat, actual_text, depth=0, speaker=speaker)
 
 
-async def _speak_farewell_direct(conn: "ConnectionHandler", phrase: str) -> bool:
+async def _speak_farewell_direct(
+    conn: "ConnectionHandler", phrase: str, user_query: str = ""
+) -> bool:
     """Произнести настроенную фразу прощания из готового аудиофайла, без LLM.
 
     Файл кэшируется в data/tts_cache/farewell по ключу (фраза, голос):
@@ -156,6 +158,8 @@ async def _speak_farewell_direct(conn: "ConnectionHandler", phrase: str) -> bool
         conn.sentence_id = sentence_id
         conn.client_abort = False
         try:
+            if user_query:
+                conn.dialogue.put(Message(role="user", content=user_query))
             conn.dialogue.put(Message(role="assistant", content=phrase))
         except Exception:
             pass

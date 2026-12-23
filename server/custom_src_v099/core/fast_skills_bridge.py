@@ -58,6 +58,29 @@ _WORDS_TO_NUM = {
 }
 
 
+# Прощание пользователя («пока», «до свидания», «хорошо отдыхай» и т.п.):
+# короткая реплика, заканчивающаяся прощальной формулой. В отличие от
+# ответа LLM это намерение пользователя — сразу произносим фразу прощания
+# из админки и закрываем сессию, не ждём таймаута тишины и не оставляем
+# устройство в режиме прослушивания.
+_USER_FAREWELL_RE = re.compile(
+    r"^(?:(?:ну|ладно|хорошо|всё|все|давай|ок|окей)\s+)*"
+    r"(?:пока|до\s+свидания|до\s+встречи|до\s+скорого|до\s+завтра|"
+    r"прощай(?:те)?|бывай|увидимся|спокойной\s+ночи|доброй\s+ночи|"
+    r"отдыхай|отдохни)$",
+    re.IGNORECASE,
+)
+
+
+def _is_user_farewell(text: str) -> bool:
+    t = re.sub(r"\s+", " ", (text or "").lower())
+    t = re.sub(r"[,!?;:…]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" .")
+    if not t or len(t) > 60:
+        return False
+    return bool(_USER_FAREWELL_RE.search(t))
+
+
 def _is_farewell(reply: str, custom_phrase: Optional[str] = None) -> bool:
     text = (reply or "").strip()
     if not text or len(text) > _FAREWELL_MAX_LEN:
@@ -452,6 +475,30 @@ def any_music_skill_playing() -> bool:
     )
 
 
+async def _try_handle_user_farewell(conn, query: str) -> bool:
+    if conn is None or not _is_user_farewell(query):
+        return False
+    phrase = getattr(conn, "farewell_phrase", None)
+    if not phrase:
+        end_prompt = (getattr(conn, "config", {}) or {}).get("end_prompt", {})
+        if isinstance(end_prompt, dict):
+            phrase = end_prompt.get("phrase") or ""
+    phrase = str(phrase or "").strip() or "До свидания!"
+    conn.close_after_chat = True
+    try:
+        from core.handle.receiveAudioHandle import _speak_farewell_direct
+
+        if await _speak_farewell_direct(conn, phrase, user_query=query):
+            logger.bind(tag=TAG).info(
+                f"Прощание пользователя: '{query}' -> '{phrase}' (закрываем сессию)"
+            )
+            return True
+    except Exception as exc:
+        logger.bind(tag=TAG).warning(f"user farewell direct failed: {repr(exc)}")
+    _deliver_reply(conn, query, phrase)
+    return True
+
+
 async def try_handle_fast_skill(conn, query: str) -> bool:
     """Быстрые скиллы для вызова НЕПОСРЕДСТВЕННО из event loop (listen/detect).
 
@@ -461,6 +508,11 @@ async def try_handle_fast_skill(conn, query: str) -> bool:
     """
     if not query or not isinstance(query, str) or not query.strip():
         return False
+    try:
+        if await _try_handle_user_farewell(conn, query):
+            return True
+    except Exception as exc:
+        logger.bind(tag=TAG).warning(f"user farewell check failed: {repr(exc)}")
     try:
         # wait_for сам отменяет корутину по таймауту.
         reply = await asyncio.wait_for(
