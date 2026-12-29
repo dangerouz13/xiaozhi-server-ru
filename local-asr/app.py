@@ -10,15 +10,15 @@ import numpy as np
 import soundfile as sf
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from resemblyzer import VoiceEncoder, preprocess_wav
-from vosk import Model, KaldiRecognizer
+
+import asr_backends
 
 os.environ.setdefault("OMP_NUM_THREADS", "2")
 os.environ.setdefault("MKL_NUM_THREADS", "2")
 
 app = FastAPI(title="Local ASR + Voiceprint")
 
-VOSK_MODEL_PATH = os.getenv("VOSK_MODEL_PATH", "/opt/local-asr/model-ru")
-VOICES_DIR = Path(os.getenv("VOICES_DIR", "/opt/local-asr/voices"))
+VOICES_DIR = Path(os.getenv("VOICES_DIR", "/opt/xiaozhi/local-asr/voices"))
 VOICES_DIR.mkdir(parents=True, exist_ok=True)
 META_PATH = VOICES_DIR / "voices.json"
 
@@ -31,7 +31,8 @@ MIN_MARGIN = float(os.getenv("VOICE_MARGIN", "0.025"))
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9 _-]{0,39}$")
 
-vosk_model = Model(VOSK_MODEL_PATH)
+asr_backend = asr_backends.create_backend()
+print(f"[asr] backend={asr_backend.name}", flush=True)
 encoder = VoiceEncoder("cpu")
 
 _voices_lock = threading.RLock()
@@ -133,6 +134,13 @@ def _decode_audio(raw: bytes) -> np.ndarray:
     return wav.astype(np.float32)
 
 
+@app.get("/health")
+def health():
+    with _voices_lock:
+        voices = len(speaker_embeddings)
+    return {"ok": True, "backend": asr_backend.name, "voices": voices}
+
+
 @app.post("/transcribe")
 async def transcribe(file: UploadFile = File(...)):
     raw = await file.read()
@@ -141,10 +149,7 @@ async def transcribe(file: UploadFile = File(...)):
         data = data.mean(axis=1).astype(np.int16)
     pcm_bytes = data.tobytes()
 
-    rec = KaldiRecognizer(vosk_model, sr)
-    rec.AcceptWaveform(pcm_bytes)
-    res = json.loads(rec.FinalResult())
-    text = (res.get("text") or "").strip()
+    text = asr_backend.transcribe(data, sr)
     speaker = identify_speaker(pcm_bytes, sr) if text else GUEST
     return {"text": text, "speaker": speaker}
 

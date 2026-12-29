@@ -16,7 +16,7 @@ import uuid
 import aiohttp
 
 PREVIEW_VERSION = "preview-v2"
-FAREWELL_VERSION = "farewell-v2"
+FAREWELL_VERSION = "farewell-v3"
 DEFAULT_VOICE = "kseniya"
 DEFAULT_RATE = 1.0
 DEFAULT_EXPRESS = 1.0

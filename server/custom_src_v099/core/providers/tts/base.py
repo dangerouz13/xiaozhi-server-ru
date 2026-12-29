@@ -153,6 +153,11 @@ class TTSProviderBase(ABC):
         self.ensure_encoder()
         # 保留原始文本用于显示/上报
         original_text = text
+        try:
+            from core.providers.tts.ru_normalizer import strip_stress_marks
+            original_text = strip_stress_marks(original_text)
+        except Exception:
+            pass
         text = MarkdownCleaner.clean_markdown(text)
         try:
             from core.providers.tts.ru_normalizer import normalize_ru_tts_text
@@ -232,6 +237,11 @@ class TTSProviderBase(ABC):
         self.ensure_encoder()
         # 保留原始文本用于日志/显示
         original_text = text
+        try:
+            from core.providers.tts.ru_normalizer import strip_stress_marks
+            original_text = strip_stress_marks(original_text)
+        except Exception:
+            pass
         text = MarkdownCleaner.clean_markdown(text)
         try:
             from core.providers.tts.ru_normalizer import normalize_ru_tts_text

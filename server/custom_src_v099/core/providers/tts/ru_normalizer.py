@@ -425,6 +425,20 @@ def _tenth_word(frac_str: str) -> str:
     return "десятых"
 
 
+_CYR_CONSONANTS = "бвгджзйклмнпрстфхцчшщъьБВГДЖЗЙКЛМНПРСТФХЦЧШЩЪЬ"
+_CYR_VOWELS = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
+_STRESS_MARK_RE = re.compile(
+    r"(?<=[" + _CYR_CONSONANTS + r"])\+(?=[" + _CYR_VOWELS + r"])"
+)
+
+
+def strip_stress_marks(text: str) -> str:
+    """Убрать маркеры ударения Silero («+» между согласной и гласной)."""
+    if not text:
+        return text
+    return _STRESS_MARK_RE.sub("", str(text))
+
+
 def normalize_ru_tts_text(text: str) -> str:
     if not text:
         return text
@@ -553,11 +567,21 @@ def normalize_ru_tts_text(text: str) -> str:
     # Сокращения и аббревиатуры раскрываем до латиницы
     s = _expand_abbreviations(s)
 
-    # Оставшиеся знаки + перед словами
-    s = re.sub(r"\s*\+\s*", " плюс ", s)
+    # Оставшиеся «+»: маркер ударения (согласная + гласная, Пак+едова)
+    # сохраняем для Silero v5, все прочие (2+2, +5) — это «плюс».
+    def _plus_repl(m: re.Match) -> str:
+        src = m.string
+        i = m.start()
+        prev = src[i - 1] if i > 0 else ""
+        nxt = src[i + 1] if i + 1 < len(src) else ""
+        if prev in _CYR_CONSONANTS and nxt in _CYR_VOWELS:
+            return "+"
+        return " плюс "
+
+    s = re.sub(r"\+", _plus_repl, s)
     # Латинские слова (Google, ChatGPT, ...) TeraTTS не произносит — транслит
     s = latinize_to_cyrillic(s)
-    # Точечные исправления ударений (после замены «+» на «плюс»)
+    # Точечные исправления ударений
     s = _apply_stress_overrides(s)
     s = re.sub(r"\s+", " ", s).strip()
     return s

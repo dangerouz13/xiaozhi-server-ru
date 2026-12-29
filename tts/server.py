@@ -206,6 +206,23 @@ def _latin_repl(m) -> str:
     return f" {translated} " if translated else " "
 
 
+_CYR_CONSONANTS = "бвгджзйклмнпрстфхцчшщъьБВГДЖЗЙКЛМНПРСТФХЦЧШЩЪЬ"
+_CYR_VOWELS = "аеёиоуыэюяАЕЁИОУЫЭЮЯ"
+
+
+def _replace_plus_marks(text: str) -> str:
+    def repl(m):
+        src = m.string
+        i = m.start()
+        prev = src[i - 1] if i > 0 else ""
+        nxt = src[i + 1] if i + 1 < len(src) else ""
+        if prev in _CYR_CONSONANTS and nxt in _CYR_VOWELS:
+            return "+"
+        return " плюс "
+
+    return re.sub(r"\+", repl, text)
+
+
 def _normalize_text(text: str) -> str:
     t = text or ""
     for ch in ("—", "–", "−", "‑", "‒", "―"):
@@ -214,7 +231,10 @@ def _normalize_text(text: str) -> str:
         t = t.replace(ch, " ")
     t = t.replace("%", " процентов ").replace("№", " номер ")
     t = t.replace("&", " и ").replace("@", " собака ")
-    t = t.replace("+", " плюс ").replace("=", " равно ").replace("#", " ")
+    # «+» между согласной и гласной — маркер ударения Silero v5
+    # (Пак+едова), наружу слова он не произносится как «плюс».
+    t = _replace_plus_marks(t)
+    t = t.replace("=", " равно ").replace("#", " ")
     t = re.sub(r"[\[\](){}<>|/\\^$*_~]", " ", t)
     t = re.sub(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", _time_repl, t)
     t = re.sub(r"(?<!\d)(\d+)[.,](\d+)(?!\d)", _decimal_repl, t)
@@ -544,7 +564,8 @@ def synthesize_raw_wav(text: str, out_wav_path: str, speaker: str = "default",
         selected_speaker = DEFAULT_SPEAKER
 
     normalized = _normalize_text(text or "")
-    # Чистый текст без внешних '+' — apply_tts сам ставит ударения и ё.
+    # Явные маркеры '+' из текста сохраняем (apply_tts доставит остальные
+    # ударения и ё сам).
     clean = sanitize(normalized.lower())
     if not _has_letters(clean):
         # Nothing pronounceable (emoji/punctuation-only): emit 0.4s silence.

@@ -8,6 +8,11 @@ venv/
 # локальные веса/модели (не в гите)
 local-asr/model-ru/
 local-asr/voices_large/
+local-asr/tinyasr-src/
+local-asr/tinyasr_bridge/target/
+local-asr/tinyasr_bridge/Cargo.lock
+local-asr/models/
+local-asr/lib/
 
 # временное
 *.bak

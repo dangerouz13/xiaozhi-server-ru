@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-29
+
+### Локальный ASR: сменные бэкенды tinyasr / vosk / gigaam
+- `local-asr/asr_backends.py`: выбор ASR через `ASR_BACKEND` (`tinyasr|vosk|gigaam`, по умолчанию `vosk`); `TinyASRBackend` (ctypes → `libtinyasr_bridge.so`, модель `en-ru-uk.tzf` + `silero_vad.onnx`, `TINYASR_LANG/BEAM/THREADS/HOTWORDS`), `VoskBackend` (прежний Vosk), `GigaAMBackend` — зарезервирован (понятная ошибка при включении).
+- `local-asr/tinyasr_bridge/`: Rust cdylib-обёртка над `dkaraush/tinyasr` (pinned commit `c2e03f26`, Apache-2.0): `tinyasr_bridge_load` / `tinyasr_bridge_transcribe`, мьютекс на модель, `catch_unwind`; `build.sh` ставит rustup в `/opt/xiaozhi/local-asr/.cargo`, клонирует исходники sparse-checkout, собирает `lib/libtinyasr_bridge.so`.
+- `local-asr/app.py`: ASR через `asr_backends.create_backend()`, добавлен `GET /health` (`{ok, backend, voices}`), путь голосов по умолчанию `/opt/xiaozhi/local-asr/voices`.
+- Деплой: Rust-мост собран на сервере, модели скачаны в `/opt/xiaozhi/local-asr/models/tinyasr`; `local-asr.service` переведён на `ASR_BACKEND=tinyasr` (бэкап юнита `.vosk-bak`). Проверка: `/transcribe` на `quiet_oleg.wav` → «Джарис. Как дела? Привет!», speaker «Олег», ~2.3 с; память сервиса ~450 МБ. Откат: `ASR_BACKEND=vosk` + restart.
+
 ## 2026-12-23
 
 ### Голоса (voiceprint): распознавание живого голоса с микрофона

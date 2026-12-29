@@ -89,12 +89,35 @@ def _is_farewell(reply: str, custom_phrase: Optional[str] = None) -> bool:
         return True
     phrase = (custom_phrase or "").strip()
     if phrase:
+        # В админке ударение хранится маркером «+» (Пак+едова), в субтитрах
+        # и репликах LLM его нет — сравниваем без маркеров.
+        phrase = re.sub(r"(?<=[А-Яа-яЁё])\+(?=[А-Яа-яЁё])", "", phrase)
         norm_text = re.sub(r"\s+", " ", text.lower()).strip(" !.,…")
         norm_phrase = re.sub(r"\s+", " ", phrase.lower()).strip(" !.,…")
         if norm_phrase and len(norm_text) <= max(_FAREWELL_MAX_LEN, len(norm_phrase) + 40):
             if norm_text.endswith(norm_phrase) or norm_phrase in norm_text:
                 return True
     return False
+
+
+def _unwrap_speaker_query(query: str) -> str:
+    """Вернуть чистый текст из JSON-обёртки говорящего для fast skills.
+
+    В первой реплике сессии startToChat кладёт в LLM/чат строку
+    {"speaker": "...", "content": "..."} (чтобы модель один раз назвала
+    говорящего). Скиллы должны видеть только content.
+    """
+    if not isinstance(query, str):
+        return query
+    s = query.strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            data = json.loads(s)
+        except Exception:
+            return query
+        if isinstance(data, dict) and isinstance(data.get("content"), str):
+            return data["content"]
+    return query
 
 
 def _parse_volume_command(text: str, current_vol: int) -> Optional[int]:
@@ -522,15 +545,18 @@ async def try_handle_fast_skill(conn, query: str) -> bool:
     """
     if not query or not isinstance(query, str) or not query.strip():
         return False
+    clean_query = _unwrap_speaker_query(query)
+    if not clean_query or not str(clean_query).strip():
+        clean_query = query
     try:
-        if await _try_handle_user_farewell(conn, query):
+        if await _try_handle_user_farewell(conn, clean_query):
             return True
     except Exception as exc:
         logger.bind(tag=TAG).warning(f"user farewell check failed: {repr(exc)}")
     try:
         # wait_for сам отменяет корутину по таймауту.
         reply = await asyncio.wait_for(
-            route_fast_skills(query, conn=conn), timeout=15.0
+            route_fast_skills(clean_query, conn=conn), timeout=15.0
         )
     except asyncio.TimeoutError:
         logger.bind(tag=TAG).warning("route_fast_skills timeout 15s — задача отменена")
@@ -541,7 +567,7 @@ async def try_handle_fast_skill(conn, query: str) -> bool:
 
     if not reply:
         return False
-    _deliver_reply(conn, query, reply)
+    _deliver_reply(conn, clean_query, reply)
     return True
 
 

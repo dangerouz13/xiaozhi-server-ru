@@ -119,6 +119,13 @@ async def _speak_farewell_direct(
     phrase = " ".join(str(phrase or "").split())
     if not phrase or getattr(conn, "tts", None) is None:
         return False
+    display_phrase = phrase
+    try:
+        from core.providers.tts.ru_normalizer import strip_stress_marks
+
+        display_phrase = strip_stress_marks(phrase)
+    except Exception:
+        pass
     try:
         import uuid
         from core.providers.tts.dto.dto import ContentType, TTSMessageDTO
@@ -160,10 +167,10 @@ async def _speak_farewell_direct(
         try:
             if user_query:
                 conn.dialogue.put(Message(role="user", content=user_query))
-            conn.dialogue.put(Message(role="assistant", content=phrase))
+            conn.dialogue.put(Message(role="assistant", content=display_phrase))
         except Exception:
             pass
-        conn.tts.store_tts_text(sentence_id, phrase)
+        conn.tts.store_tts_text(sentence_id, display_phrase)
 
         # Устройство начинает принимать аудио только в состоянии Speaking:
         # tts start переводит его туда (раньше прощание уходило без start).
@@ -174,7 +181,7 @@ async def _speak_farewell_direct(
             audio_packets = await audio_to_conn_data(conn, wav_path)
             if audio_packets:
                 conn.tts.tts_audio_queue.put(
-                    (SentenceType.FIRST, audio_packets, phrase, sentence_id)
+                    (SentenceType.FIRST, audio_packets, display_phrase, sentence_id)
                 )
                 conn.tts.tts_audio_queue.put(
                     (SentenceType.LAST, [], None, sentence_id)

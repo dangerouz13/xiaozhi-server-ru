@@ -45,7 +45,7 @@ xiaozhi-esp32-server:ru-backup (Docker, сеть xiaozhi-net)
 | `server/custom_src_v099/patch_*.py` | Идемпотентные патчи базового образа: `connection` (хук моста в чат), `listen_handler` (fast skills в `listen/detect`), `send_audio`, `ota_timezone`, `logger`, `tts_url` |
 | `server/data/.config.yaml.example` | Шаблон конфигурации (модули VAD/ASR/LLM/TTS, плейсхолдеры ключей). Копируется в `server/data/.config.yaml`, который в `.gitignore` и в репозиторий не попадает |
 | `tts/server.py` + `tts/Dockerfile` | HTTP-сервер TTS на Silero `v5_5_ru` (`torch.package`, модель `v5_5_ru.pt` в overlay-образе): `/tts` и `/voices`, 5 голосов (`aidar`, `baya`, `kseniya`, `xenia`, `eugene`), ударения `silero-stress`, Studio EQ; чанки ≤180 симв., `torch.set_num_threads`, синтез под `_synth_lock` |
-| `local-asr/app.py` | ASR на Vosk (`vosk-model-small-ru-0.22`) + голоспринт на `resemblyzer`: `/transcribe` возвращает `{text, speaker}` — распознаёт, КТО говорит (по образцам из `voices/*.wav`, порог схожести 0.72) |
+| `local-asr/app.py`, `local-asr/asr_backends.py`, `local-asr/tinyasr_bridge/` | ASR со сменными бэкендами (`ASR_BACKEND=tinyasr\|vosk\|gigaam`, по умолчанию `vosk`; `gigaam` зарезервирован) + голоспринт на `resemblyzer`: `/transcribe` возвращает `{text, speaker}`, `/health` — `{ok, backend, voices}`. Бэкенд `tinyasr` — Rust/INT4 Zipformer (`en-ru-uk`, модель + VAD в `/opt/xiaozhi/local-asr/models/tinyasr`) через C-обёртку `local-asr/tinyasr_bridge` (`build.sh` собирает `lib/libtinyasr_bridge.so`); порог голоса 0.50 |
 | `rebuild.sh` | Пересборка стека: TTS (base+overlay) пропускается, если `tera-tts` работает исправно (`FORCE_TTS=1` — форс; обязателен при правках `tts/`), сборка `xiaozhi-esp32-server:latest` с rollback-тегом `ru-prev`, пересоздание контейнеров, health-check (голоса TTS, OTA, контрольный синтез) |
 
 ## Голосовые возможности
@@ -102,6 +102,37 @@ Motor и тематические фиды Ленты) + региональны�
 
 Кросс-стопы: любой из четырёх аудиоскиллов при старте останавливает
 остальные — устройство всегда принадлежит одному потоку.
+
+### LLM-диалог
+
+### Локальный ASR: tinyasr / Vosk
+
+`local-asr` выбирает бэкенд переменной окружения `ASR_BACKEND` (`tinyasr`,
+`vosk`, `gigaam` — пока не подключён). По умолчанию `vosk` для безопасного
+отката; на проде включён `tinyasr`:
+
+```bash
+# в /etc/systemd/system/local-asr.service
+Environment="ASR_BACKEND=tinyasr"
+# опционально: TINYASR_LANG=ru, TINYASR_BEAM=4, TINYASR_THREADS=2,
+# TINYASR_HOTWORDS="моя волна,напомни,погода"
+sudo systemctl daemon-reload && sudo systemctl restart local-asr
+curl -s http://127.0.0.1:8091/health
+```
+
+Сборка tinyasr-обёртки на сервере (Rust, без системных зависимостей):
+
+```bash
+# исходники tinyasr (pinned commit) — в /opt/xiaozhi/local-asr/tinyasr-src,
+# обёртка — в /opt/xiaozhi/local-asr/tinyasr_bridge
+sudo env BASE=/opt/xiaozhi/local-asr bash /opt/xiaozhi/local-asr/tinyasr_bridge/build.sh
+# модели (en-ru-uk.tzf + silero_vad.onnx) распаковываются в
+# /opt/xiaozhi/local-asr/models/tinyasr/
+```
+
+Откат на Vosk: заменить `ASR_BACKEND=tinyasr` на `vosk` (или
+`ASR_BACKEND=vosk`) и перезапустить сервис; резервный юнит —
+`/etc/systemd/system/local-asr.service.vosk-bak`.
 
 ### LLM-диалог
 
@@ -230,8 +261,9 @@ Groq как фолбэк; ответы озвучиваются TeraTTS с ра�
 ## Развёртывание
 
 Требования: Linux (Ubuntu / Astra), Docker, SOCKS5-прокси для доступа к
-Gemini/Groq/yt-dlp/Яндексу, модель Vosk (`vosk-model-small-ru-0.22` в
-`local-asr/model-ru`, не версионируется).
+Gemini/Groq/yt-dlp/Яндексу, модель ASR (`vosk-model-small-ru-0.22` в
+`local-asr/model-ru` или tinyasr `en-ru-uk.tzf` + `silero_vad.onnx` в
+`/opt/xiaozhi/local-asr/models/tinyasr`, не версионируются).
 
 ```bash
 git clone <url> xiaozhi-server && cd xiaozhi-server

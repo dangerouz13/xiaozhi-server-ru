@@ -70,6 +70,29 @@ _ORDINAL_RE = re.compile(
     r"\b(перв|втор|трет|четверт|пят|шест|седьм|восьм|девят|десят)\w*"
 )
 
+_NUM_WORD_ALT = "|".join(
+    sorted((re.escape(w) for w in _NUM_WORDS), key=len, reverse=True)
+)
+
+_PENDING_TTL = 180
+
+_ASR_REMINDER_PREFIX_RE = re.compile(
+    r"^\s*(наклонн\w*|наклан\w*|наклон\w*)\b", re.IGNORECASE
+)
+
+
+def _unwrap_speaker_json(raw: str) -> str:
+    """Достать content из обёртки {"speaker": ..., "content": ...}."""
+    s = str(raw or "").strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            data = json.loads(s)
+        except Exception:
+            return raw
+        if isinstance(data, dict) and isinstance(data.get("content"), str):
+            return data["content"]
+    return raw
+
 
 def _to_int(token: str) -> Optional[int]:
     tok = str(token or "").strip().lower()
@@ -126,30 +149,63 @@ def _parse_relative(t: str, base: datetime) -> Optional[Tuple[datetime, str]]:
     return None
 
 
+def _apply_period(hh: int, suffix: Optional[str]) -> Optional[int]:
+    if hh < 0 or hh > 23:
+        return None
+    if suffix in ("дня", "вечера") and hh < 12:
+        hh += 12
+    elif suffix in ("утра", "ночи") and hh == 12:
+        hh = 0
+    return hh if 0 <= hh <= 23 else None
+
+
 def _parse_time(t: str) -> Optional[Tuple[int, int, str]]:
-    # 18:30 / в 09:05
-    m = re.search(r"\b(?:в|к|на)\s+(\d{1,2}):(\d{2})\b", t)
+    # 18:30 / в 09:05 / просто 18:50
+    m = re.search(r"(?:(?:в|к|на)\s+)?\b(\d{1,2}):(\d{2})\b", t)
     if m:
         hh, mm = int(m.group(1)), int(m.group(2))
         if 0 <= hh <= 23 and 0 <= mm <= 59:
             return hh, mm, m.group(0)
-    # в 8 вечера / в 9 утра / в 15 часов
+    # «восемнадцать пятьдесят», «шесть часов вечера пятьдесят минут»,
+    # «в восемь тридцать», «в шесть вечера».
     m = re.search(
-        r"\b(?:в|к|на)\s+(\d{1,2})\s*(?:час(?:а|ов)?)?\s*"
-        r"(утра|дня|вечера|ночи)\b",
+        r"\b(?:(?P<prep>в|к|на)\s+)?"
+        r"(?P<h>" + _NUM_WORD_ALT + r")"
+        r"(?:\s+час(?:а|ов)?)?"
+        r"(?:\s+(?P<period>утра|дня|вечера|ночи))?"
+        r"(?:\s+(?P<min>" + _NUM_WORD_ALT + r")\s*(?:минут[уы]?|мин)?)?\b",
         t,
     )
     if m:
-        hh = int(m.group(1))
-        suffix = m.group(2)
-        if suffix in ("дня", "вечера") and hh < 12:
-            hh += 12
-        elif suffix == "утра" and hh == 12:
-            hh = 0
-        elif suffix == "ночи" and hh == 12:
-            hh = 0
-        if 0 <= hh <= 23:
-            return hh, 0, m.group(0)
+        raw = m.group(0).lower()
+        hh = _to_int(m.group("h"))
+        mm = _to_int(m.group("min")) if m.group("min") else 0
+        has_marker = bool(
+            m.group("prep") or m.group("period") or m.group("min")
+            or re.search(r"\bчас", raw)
+        )
+        if has_marker and hh is not None and mm is not None:
+            hh = _apply_period(hh, m.group("period"))
+            if hh is not None and 0 <= mm <= 59:
+                return hh, mm, m.group(0)
+    # в 8 вечера / в 9 утра / 6 часов вечера 50 минут
+    m = re.search(
+        r"\b(?:(?:в|к|на)\s+)?(\d{1,2})\s*(?:час(?:а|ов)?)?\s*"
+        r"(утра|дня|вечера|ночи)\b"
+        r"(?:\s+(\d{1,2})\s*(?:минут[уы]?|мин)?)?",
+        t,
+    )
+    if m:
+        hh = _apply_period(int(m.group(1)), m.group(2))
+        mm = int(m.group(3)) if m.group(3) else 0
+        if hh is not None and 0 <= mm <= 59:
+            return hh, mm, m.group(0)
+    # в 18 50 (цифры без двоеточия, только с предлогом)
+    m = re.search(r"\b(?:в|к|на)\s+(\d{1,2})\s+(\d{2})\b", t)
+    if m:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return hh, mm, m.group(0)
     # в 18 / в 9 / к 7 (не путать с датой «на 15 декабря»)
     m = re.search(
         r"\b(?:в|к|на)\s+(\d{1,2})\s*(?:час(?:а|ов)?)?"
@@ -343,8 +399,35 @@ def _parse_repeat(t: str) -> Tuple[str, List[str]]:
     return repeat, spans
 
 
+def _normalize_asr_task_text(t: str) -> str:
+    """Поправить типовые ASR-искажения «напомни» в начале фразы."""
+    m = _ASR_REMINDER_PREFIX_RE.match(t)
+    if not m:
+        return t
+    rest = t[m.end():].strip()
+    if not rest:
+        return t
+    base = now_msk()
+    has_when = bool(
+        _parse_relative(rest, base)
+        or _parse_time(rest)
+        or _parse_date(rest, base)
+    )
+    has_action = bool(
+        re.search(
+            r"\b(?:выпить|принять|купить|позвонить|написать|сделать|забрать|"
+            r"оплатить|пойти|сходить|проверить|поздравить|заказать|покормить|"
+            r"записаться|сдать|заехать|отправить)\w*\b",
+            rest,
+        )
+    )
+    if has_when or has_action:
+        return "напомни " + rest
+    return t
+
+
 def _clean_title(raw: str, spans: List[str]) -> str:
-    title = str(raw or "").strip()
+    title = _unwrap_speaker_json(str(raw or "")).strip()
 
     trigger_re = re.compile(
         r"^\s*(?:пожалуйста[,\s]+)?"
@@ -413,12 +496,80 @@ def _looks_task_related(t: str) -> bool:
 class TasksSkill:
     def __init__(self):
         self._last_list: List[str] = []
+        # Черновик напоминания, ожидающий уточнения времени («Во сколько?»):
+        # {device_key: {title, date, repeat, created}}.
+        self._pending: Dict[str, Dict[str, Any]] = {}
 
     # --- выбор задач по названию -------------------------------------------
     def _device_key(self, conn: Any) -> str:
         if conn is None:
             return ""
         return normalize_device_key(getattr(conn, "device_id", None))
+
+    def _pending_key(self, conn: Any) -> str:
+        return self._device_key(conn) or "_"
+
+    def _get_pending(self, conn: Any) -> Optional[Dict[str, Any]]:
+        key = self._pending_key(conn)
+        draft = self._pending.get(key)
+        if not draft:
+            return None
+        if time.time() - float(draft.get("created") or 0) > _PENDING_TTL:
+            self._pending.pop(key, None)
+            return None
+        return draft
+
+    def _clear_pending(self, conn: Any) -> None:
+        self._pending.pop(self._pending_key(conn), None)
+
+    def _try_resolve_pending(self, t: str, conn: Any) -> Optional[str]:
+        draft = self._get_pending(conn)
+        if not draft:
+            return None
+        if re.fullmatch(r"(?:отмена|отменить|не\s+надо|не\s+нужно|ничего|забудь)", t):
+            self._clear_pending(conn)
+            return "Хорошо, напоминание отменил."
+        base = now_msk()
+        dt, has_time, spans, _ = _parse_when(t, base)
+        if dt is None or not has_time:
+            return None
+        # Уточнение времени — это короткая фраза без нового названия задачи.
+        clean = t
+        for span in sorted(spans, key=len, reverse=True):
+            if span:
+                clean = re.sub(re.escape(span), " ", clean, flags=re.IGNORECASE)
+        clean = re.sub(
+            r"\b(?:напомни|напомнить|напоминание|пожалуйста|мне|на|в|во|к|про|о|об)\b",
+            " ",
+            clean,
+        )
+        clean = re.sub(r"[^0-9a-zа-яё]+", " ", clean).strip()
+        if clean:
+            return None
+        self._clear_pending(conn)
+        if re.search(r"\bчерез\b", t):
+            target = dt
+        else:
+            d = datetime.strptime(draft["date"], "%Y-%m-%d").date()
+            target = datetime(d.year, d.month, d.day, dt.hour, dt.minute, tzinfo=MSK)
+        ts = int(target.timestamp())
+        title = draft["title"]
+        repeat = draft.get("repeat") or ""
+        task = tasks_store.add_task(
+            title,
+            due=ts,
+            remind_at=ts,
+            device_mac=self._device_key(conn),
+            source="voice",
+            repeat=repeat,
+        )
+        if not task:
+            return "Не получилось записать задачу."
+        if repeat:
+            label = tasks_store.REPEAT_LABELS.get(repeat, "регулярно")
+            time_part = fmt_time_spoken(target.hour, target.minute)
+            return f"Хорошо, буду напоминать {label} в {time_part}: {title}."
+        return f"Напомню {fmt_when_spoken(ts)}: {title}."
 
     def _find_task(
         self, query: str, device_key: str = "", include_done: bool = False
@@ -711,6 +862,18 @@ class TasksSkill:
             if is_remind:
                 return "Что именно напомнить?"
             return "Какую задачу записать?"
+        # Напоминание с датой, но без времени: не подставляем молча 09:00,
+        # сохраняем черновик и спрашиваем время; следующая фраза его уточнит.
+        if is_remind and when_dt is not None and not has_time:
+            if repeat == "weekdays" and when_dt.weekday() >= 5:
+                when_dt = when_dt + timedelta(days=7 - when_dt.weekday())
+            self._pending[self._pending_key(conn)] = {
+                "title": title,
+                "date": when_dt.date().isoformat(),
+                "repeat": repeat,
+                "created": time.time(),
+            }
+            return f"Во сколько напомнить: {title}?"
         default_remind = False
         remind_ts = None
         due_ts = None
@@ -857,10 +1020,11 @@ class TasksSkill:
 
     # --- entrypoint ---------------------------------------------------------
     async def handle(self, text: str, conn=None) -> Optional[str]:
-        raw = str(text or "").strip()
+        raw = _unwrap_speaker_json(str(text or "")).strip()
         if not raw:
             return None
         t = re.sub(r"\s+", " ", raw.lower()).strip(" ?!.,")
+        t = _normalize_asr_task_text(t)
 
         # 0. Триггер устройства: озвучить наступившие напоминания (устройство
         # в Idle держит WS закрытым и опрашивает /device/tasks само).
@@ -880,6 +1044,12 @@ class TasksSkill:
                     f"tasks claim due failed: {exc!r}"
                 )
                 return "Напоминаний нет."
+
+        # Черновик напоминания, ждущий времени («Во сколько напомнить?»).
+        pending_reply = self._try_resolve_pending(t, conn)
+        if pending_reply is not None:
+            return pending_reply
+        self._clear_pending(conn)
 
         # 1. Список задач
         reply = self._handle_list(t, conn)
